@@ -40,11 +40,12 @@ pub struct Prepared is
     pub blocks:   string        ;; plik z blokami <package> nowych pakietów (do instdb::merge)
     pub removals: [string]      ;; NEVRA pakietów do usunięcia z systemu
     pub actions:  [string]      ;; "rodzaj TAB nevra" (install/upgrade/downgrade/erase/…)
+    pub replaced: [string]      ;; NEVRA zainstalowanych pakietów zastępowanych (upgrade/obsoleted…) — wykreślane z installed.xml
     pub warnings: [string]
 end
 
 fn pfail(msg: string) -> Prepared is
-    return Prepared { ok: false, error: msg, problems: [], steps: [], files: [], blocks: "", removals: [], actions: [], warnings: [] }
+    return Prepared { ok: false, error: msg, problems: [], steps: [], files: [], blocks: "", removals: [], actions: [], replaced: [], warnings: [] }
 end
 
 ;; Samo odświeżenie metadanych (lpm sync).
@@ -63,18 +64,19 @@ end
 pub fn prepare(r: Request, download: bool) -> Prepared is
     let ce: string = conf::check(r.repos_file, r.releasever, r.arch)
     if ce != "" is return pfail(ce) end
-    let repos: [conf::Repo] = conf::load(r.repos_file, r.releasever, r.arch)
+    let repos0: [conf::Repo] = conf::load(r.repos_file, r.releasever, r.arch)
     let pol: policy::Policy = policy::load(r.policy_file)
     let pv: [string] = policy::validate(pol)
     if pv.len() > 0 is return pfail("compat.hk: " + pv[0]) end
-    let se: string = meta::sync_all(r.cache, repos)
+    let se: string = meta::sync_all(r.cache, repos0)
     if se != "" is return pfail(se) end
+    let repos: [conf::Repo] = meta::resolved(r.cache, repos0)   ;; baseurl = lustro, które obsłużyło sync (mirrorlist/metalink)
     let sol: solve::Solution = solve::resolve_req(r.cache, repos, pol, r.arch, r.installed_xml, r.want, r.erase, r.update, r.mode, r.opts)
     if !sol.ok is
-        return Prepared { ok: false, error: sol.error, problems: sol.problems, steps: [], files: [], blocks: "", removals: [], actions: [], warnings: sol.warnings }
+        return Prepared { ok: false, error: sol.error, problems: sol.problems, steps: [], files: [], blocks: "", removals: [], actions: [], replaced: [], warnings: sol.warnings }
     end
     if sol.steps.len() == 0 is
-        return Prepared { ok: true, error: "", problems: [], steps: [], files: [], blocks: "", removals: sol.removals, actions: sol.actions, warnings: sol.warnings }
+        return Prepared { ok: true, error: "", problems: [], steps: [], files: [], blocks: "", removals: sol.removals, actions: sol.actions, replaced: sol.replaced, warnings: sol.warnings }
     end
     let mut files: [string] = []
     if download is
@@ -103,13 +105,15 @@ pub fn prepare(r: Request, download: bool) -> Prepared is
         if wants != "" is
             let wf: string = blocks + ".wants"
             if !ft::sys::write_text(wf, wants) is return pfail("nie można zapisać " + wf) end
-            let be: string = instdb::extract_blocks(meta::primary_xml(r.cache, repos[k].name), wf, blocks)
+            let mut flx: string = ""
+            if repos[k].filelists is flx = meta::filelists_xml(r.cache, repos[k].name) end
+            let be: string = instdb::extract_blocks_ex(meta::primary_xml(r.cache, repos[k].name), flx, wf, blocks)
             ft::sys::rm_f(wf)
             if be != "" is return pfail(be) end
         end
         k += 1
     end
-    return Prepared { ok: true, error: "", problems: [], steps: sol.steps, files: files, blocks: blocks, removals: sol.removals, actions: sol.actions, warnings: sol.warnings }
+    return Prepared { ok: true, error: "", problems: [], steps: sol.steps, files: files, blocks: blocks, removals: sol.removals, actions: sol.actions, replaced: sol.replaced, warnings: sol.warnings }
 end
 
 pub struct Installed is
@@ -121,6 +125,7 @@ end
 ;; zapisuje <root>/usr/share/legendaryos/installed.xml (baza dla przyszłych `lpm install`).
 pub fn install_into(root: string, p: Prepared, r: Request) -> Installed is
     let mut warn: [string] = []
+    if p.files.len() != p.steps.len() is return Installed { error: "install_into: brak pobranych plików RPM (prepare z download=false?)", warnings: warn } end
     let mut i: int = 0
     while i < p.steps.len() is
         let e: string = extract::extract(p.files[i], root)
@@ -138,9 +143,35 @@ pub fn install_into(root: string, p: Prepared, r: Request) -> Installed is
     end
     let dir: string = ft::text::path_join(root, "usr/share/legendaryos")
     ft::sys::mkdir_p(dir)
-    let me: string = instdb::merge("", p.blocks, ft::text::path_join(dir, "installed.xml"))
+    let me: string = commit_db(ft::text::path_join(dir, "installed.xml"), p, r.opts)
     if me != "" is return Installed { error: me, warnings: warn } end
     return Installed { error: "", warnings: warn }
+end
+
+;; Klucze "name TAB ver TAB rel TAB arch" pakietów do wykreślenia z bazy (usunięte + zastępowane).
+fn gone_keys(p: Prepared) -> [string] is
+    let mut keys: [string] = []
+    let mut i: int = 0
+    while i < p.removals.len() is
+        let k: string = pure::nevra_key(p.removals[i])
+        if k != "" is keys.push(k) end
+        i += 1
+    end
+    let mut j: int = 0
+    while j < p.replaced.len() is
+        let k2: string = pure::nevra_key(p.replaced[j])
+        if k2 != "" is keys.push(k2) end
+        j += 1
+    end
+    return keys
+end
+
+;; Aktualizuje installed.xml po udanej transakcji: dopisuje nowe bloki, wykreśla usunięte i zastąpione pakiety
+;; (upgrade nie dubluje wpisu), zapis atomowy. Używane przez install_into (lepm) i przez lpm po rozpakowaniu do warstwy.
+;; Nie zmienia nic, gdy transakcja jest pusta. "" = OK albo opis błędu.
+pub fn commit_db(installed_xml: string, p: Prepared, opts: [string]) -> string is
+    if p.steps.len() == 0 && p.removals.len() == 0 && p.replaced.len() == 0 is return "" end
+    return instdb::merge_ex(installed_xml, p.blocks, gone_keys(p), solve::opt_values(opts, "multiversion"), installed_xml)
 end
 
 ;; ═══ Fasada z typami prostymi (dla lpm/lepm — omija N2: nie trzeba tworzyć ani czytać struktur lrpm) ═══
@@ -186,6 +217,7 @@ end
 ;; Pełne żądanie solvera (lpm solve/upgrade, lepm): wiersze TSV jak w flat_prepare, a dodatkowo
 ;;   A TAB rodzaj TAB nevra      — akcja (install/upgrade/downgrade/reinstall/erase/…)
 ;;   R TAB nevra                 — pakiet do usunięcia
+;;   X TAB nevra                 — zainstalowany pakiet zastępowany (upgrade/obsoleted…): też do wykreślenia z installed.xml
 ;;   W TAB ostrzeżenie
 ;; `download` = false → sam plan (nic nie jest pobierane).
 pub fn flat_solve(cache: string, repos_file: string, policy_file: string, releasever: string, arch: string,
@@ -227,6 +259,11 @@ pub fn flat_solve(cache: string, repos_file: string, policy_file: string, releas
         out.push("R" + t + p.removals[r])
         r += 1
     end
+    let mut x: int = 0
+    while x < p.replaced.len() is
+        out.push("X" + t + p.replaced[x])
+        x += 1
+    end
     let mut k: int = 0
     while k < p.steps.len() is
         let s: pure::Step = p.steps[k]
@@ -237,6 +274,37 @@ pub fn flat_solve(cache: string, repos_file: string, policy_file: string, releas
     end
     if p.blocks != "" is out.push("B" + t + p.blocks) end
     return out
+end
+
+;; Aktualizacja installed.xml dla lpm bez struktur lrpm: `blocks` = ścieżka z wiersza B, `removed` = NEVRA z wierszy R i X
+;; (wszystkie pakiety do wykreślenia), `opts` jak w flat_solve (multiversion=NAZWA). "" = OK.
+pub fn flat_commit_db(installed_xml: string, blocks: string, removed: [string], opts: [string]) -> string is
+    let mut keys: [string] = []
+    let mut i: int = 0
+    while i < removed.len() is
+        let k: string = pure::nevra_key(removed[i])
+        if k != "" is keys.push(k) end
+        i += 1
+    end
+    return instdb::merge_ex(installed_xml, blocks, keys, solve::opt_values(opts, "multiversion"), installed_xml)
+end
+
+;; Najprostsza integracja dla lpm/lepm: po UDANYM zastosowaniu transakcji (pliki rozpakowane/usunięte) podaj
+;; wiersze z flat_solve — funkcja sama wybierze B (nowe bloki) oraz R i X (pakiety do wykreślenia) i zaktualizuje
+;; installed.xml. Wiersz E (plan z błędem) → błąd i NIC nie jest zmieniane. "" = OK.
+pub fn flat_commit_rows(installed_xml: string, rows: [string], opts: [string]) -> string is
+    let mut blocks: string = ""
+    let mut removed: [string] = []
+    let mut i: int = 0
+    while i < rows.len() is
+        let f: [string] = pure::split(rows[i], pure::tab())
+        i += 1
+        if f.len() < 2 is continue end
+        if f[0] == "E" is return "plan zawiera błąd, baza nie została zmieniona: " + f[1] end
+        if f[0] == "B" is blocks = f[1] end
+        if f[0] == "R" || f[0] == "X" is removed.push(f[1]) end
+    end
+    return flat_commit_db(installed_xml, blocks, removed, opts)
 end
 
 ;; Sprawdza specyfikacje/opcje bez sieci i solvera (CLI: szybki błąd przed synchronizacją).
