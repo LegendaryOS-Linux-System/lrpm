@@ -1,4 +1,4 @@
-# Solver (satsolv / libsolv) — lrpm 0.2.0
+# Solver (satsolv / libsolv) — lrpm 0.3.0
 
 lrpm używa prawdziwego solvera SAT (`use "bit -> satsolv" from "sv"`), nie heurystyki. Żądanie (`solve::resolve_req`):
 
