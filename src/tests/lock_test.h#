@@ -1,0 +1,33 @@
+use "std -> test" from "test"
+use "std -> fs" from "fs"
+use "bit -> libfasttree" from "ft"
+mod pure
+mod lock
+
+fn tmpcache(tag: string) -> string is
+    let d: string = "/tmp/lrpm-locktest-" + tag + "-" + ft::text::istr(ft::sys::pid())
+    ft::sys::rm_rf(d)
+    ft::sys::mkdir_p(d)
+    return d
+end
+
+#[test]
+fn lock_is_exclusive_and_released() is
+    let c: string = tmpcache("a")
+    test::assert_true(lock::acquire(c, 2) == "")
+    test::assert_true(lock::acquire(c, 1) != "")      ;; druga próba w tym samym procesie: pid żyje → timeout
+    lock::release(c)
+    test::assert_true(lock::acquire(c, 2) == "")
+    lock::release(c)
+    ft::sys::rm_rf(c)
+end
+
+#[test]
+fn lock_takes_over_stale_owner() is
+    let c: string = tmpcache("b")
+    ft::sys::mkdir_p(lock::lock_dir(c))
+    test::assert_true(ft::sys::write_text(ft::text::path_join(lock::lock_dir(c), "pid"), "2147483646"))
+    test::assert_true(lock::acquire(c, 3) == "")      ;; martwy pid → przejęcie
+    lock::release(c)
+    ft::sys::rm_rf(c)
+end
