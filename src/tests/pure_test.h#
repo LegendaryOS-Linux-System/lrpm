@@ -119,3 +119,24 @@ fn plan_line_split() is
     let p: [string] = pure::split_plan_line("install foo-1.0-1.x86_64")
     test::assert_true(p[0] == "install" && p[1] == "foo-1.0-1.x86_64")
 end
+
+#[test]
+fn evr_matches_release_less() is
+    test::assert_true(pure::evr_matches("1.5-1", "1.5"))
+    test::assert_true(pure::evr_matches("1:2.3-4.fc43", "2.3"))
+    test::assert_true(pure::evr_matches("1:2.3-4.fc43", "1:2.3"))
+    test::assert_true(!pure::evr_matches("1:2.3-4.fc43", "2:2.3"))
+    test::assert_true(!pure::evr_matches("1.55-1", "1.5"))
+    test::assert_true(!pure::evr_matches("1.5-1", ""))
+end
+
+#[test]
+fn split_nevra_and_key() is
+    let a: [string] = pure::split_nevra("foo-bar-2:1.2.3-4.fc43.x86_64")
+    test::assert_true(a[0] == "foo-bar" && a[1] == "2" && a[2] == "1.2.3" && a[3] == "4.fc43" && a[4] == "x86_64")
+    let b: [string] = pure::split_nevra("app-1.0-1.noarch")
+    test::assert_true(b[0] == "app" && b[1] == "0" && b[2] == "1.0" && b[3] == "1" && b[4] == "noarch")
+    test::assert_true(pure::split_nevra("garbage")[0] == "")
+    test::assert_true(pure::nevra_key("app-1.0-1.x86_64") == "app" + pure::tab() + "1.0" + pure::tab() + "1" + pure::tab() + "x86_64")
+    test::assert_true(pure::nevra_key("x") == "")
+end
