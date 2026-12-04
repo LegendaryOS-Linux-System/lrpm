@@ -23,7 +23,7 @@ fn repo_of(repos: [conf::Repo], name: string) -> conf::Repo is
         if repos[i].name == name is return repos[i] end
         i += 1
     end
-    return conf::Repo { name: "", baseurl: "", enabled: false, gpgcheck: false, gpgkey: "" }
+    return conf::Repo { name: "", baseurl: "", enabled: false, gpgcheck: false, gpgkey: "", repo_gpgcheck: false, priority: 99, mirrorlist: "", metalink: "", filelists: false }
 end
 
 ;; Importuje klucze GPG repozytoriów z gpgcheck=true do <cache>/rpmdb. "" albo błąd.
@@ -48,7 +48,7 @@ pub fn import_keys(cache: string, repos: [conf::Repo]) -> string is
             while u < urls.len() is
                 if urls[u] != "" is
                     let f: string = ft::text::path_join(kd, repos[k].name + "-" + ft::text::istr(u) + ".gpg")
-                    let mut e: string = meta::run("curl -fsSL --retry 3 -o " + ft::sys::sq(f) + " " + ft::sys::sq(urls[u]))
+                    let mut e: string = meta::run("curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 20 --speed-limit 1024 --speed-time 60 -o " + ft::sys::sq(f) + " " + ft::sys::sq(urls[u]))
                     if e != "" is return "klucz repo " + repos[k].name + ": " + e end
                     e = meta::run("rpmkeys --dbpath " + ft::sys::sq(db) + " --import " + ft::sys::sq(f))
                     if e != "" is return e end
@@ -63,6 +63,15 @@ end
 
 ;; Pobiera wszystkie brakujące RPM-y z `steps`, weryfikuje sha256 i podpis. "" albo błąd.
 pub fn fetch_all(cache: string, repos: [conf::Repo], steps: [pure::Step]) -> string is
+    ft::sys::mkdir_p(cache)
+    let le: string = lock::acquire(cache, 1800)   ;; równoległe pobieranie tych samych plików psułoby weryfikację sha256
+    if le != "" is return le end
+    let e: string = fetch_all_unlocked(cache, repos, steps)
+    lock::release(cache)
+    return e
+end
+
+fn fetch_all_unlocked(cache: string, repos: [conf::Repo], steps: [pure::Step]) -> string is
     let dir: string = ft::text::path_join(cache, "rpms")
     ft::sys::mkdir_p(dir)
     let ke: string = import_keys(cache, repos)
@@ -85,9 +94,34 @@ pub fn fetch_all(cache: string, repos: [conf::Repo], steps: [pure::Step]) -> str
     if todo > 0 is
         let cf: string = ft::text::path_join(cache, "curl.cfg")
         if !ft::sys::write_text(cf, cfg) is return "nie można zapisać " + cf end
-        let e: string = meta::run("curl -fsSL --retry 3 --parallel --parallel-max 8 --create-dirs -K " + ft::sys::sq(cf))
+        ;; błąd tej fazy NIE jest fatalny: brakujące/uszkodzone pliki dociągamy poniżej z kolejnych luster
+        let pe: string = meta::run(meta::CURL + " --parallel --parallel-max 8 --create-dirs -K " + ft::sys::sq(cf))
         ft::sys::rm_f(cf)
-        if e != "" is return e end
+    end
+    ;; failover: dla każdego pliku bez poprawnej sumy próbuj kolejnych luster (meta::download_bases)
+    let mut j0: int = 0
+    while j0 < steps.len() is
+        let s3: pure::Step = steps[j0]
+        j0 += 1
+        let f3: string = rpm_file(cache, s3)
+        if fs::exists(f3) && sha_of(f3) == s3.sha256 is continue end
+        ft::sys::rm_f(f3)
+        let r3: conf::Repo = repo_of(repos, s3.repo)
+        let bases: [string] = meta::download_bases(cache, r3)
+        let mut good: bool = false
+        let mut last: string = ""
+        let mut b: int = 0
+        while b < bases.len() && !good is
+            let e3: string = meta::run(meta::CURL + " --create-dirs -o " + ft::sys::sq(f3) + " " + ft::sys::sq(pure::url_join(bases[b], s3.location)))
+            if e3 == "" && sha_of(f3) == s3.sha256 is
+                good = true
+            else is
+                if e3 != "" is last = bases[b] + ": " + e3 else is last = bases[b] + ": zła suma sha256" end
+                ft::sys::rm_f(f3)
+            end
+            b += 1
+        end
+        if !good is return "nie udało się pobrać " + pure::nevra(s3) + " z żadnego z " + ft::text::istr(bases.len()) + " luster (ostatni błąd: " + last + ")" end
     end
     let mut j: int = 0
     while j < steps.len() is
@@ -100,8 +134,10 @@ pub fn fetch_all(cache: string, repos: [conf::Repo], steps: [pure::Step]) -> str
         end
         let r2: conf::Repo = repo_of(repos, s2.repo)
         if r2.gpgcheck is
-            let c: sys::Exec = ft::sys::exec("rpmkeys --dbpath " + ft::sys::sq(ft::text::path_join(cache, "rpmdb")) + " --checksig " + ft::sys::sq(f2))
-            if c.code != 0 is
+            let c: sys::Exec = ft::sys::exec("rpmkeys --dbpath " + ft::sys::sq(ft::text::path_join(cache, "rpmdb")) + " --define '_pkgverify_level signature' --checksig " + ft::sys::sq(f2) + " 2>&1")
+            ;; domyślnie rpmkeys sprawdza tylko skróty ("digests OK") i przepuszcza pakiet BEZ podpisu — wymagamy poziomu
+            ;; `signature` oraz wyraźnego potwierdzenia podpisu w wyniku
+            if c.code != 0 || pure::find(c.out, "signatures OK") < 0 is
                 ft::sys::rm_f(f2)
                 return "podpis GPG nie przeszedł weryfikacji: " + pure::nevra(s2) + " — " + ft::text::trim(c.out)
             end
