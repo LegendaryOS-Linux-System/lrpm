@@ -1,0 +1,39 @@
+use "std -> fs" from "fs"
+mod pure
+
+;; Blokada cache między równoległymi procesami lpm/lepm (synchronizacja metadanych, pobieranie RPM).
+;;
+;; Mechanizm: atomowy `mkdir <cache>/.lock` + plik `pid`. Nie wymaga flock ani FFI.
+;;   * zajęta blokada, której właściciel (pid) już nie żyje  → przejmowana automatycznie,
+;;   * blokada bez pid starsza niż 60 min (proces padł między mkdir a zapisem pid) → przejmowana,
+;;   * czekanie maksymalnie `timeout_s` sekund, potem błąd (nie wisimy w nieskończoność).
+;; Blokada NIE jest wielokrotna (reentrant): wywołujący nie może brać jej ponownie w tym samym procesie.
+
+pub fn lock_dir(cache: string) -> string is
+    return ft::text::path_join(cache, ".lock")
+end
+
+;; Skrypt sh zajmujący blokadę (testowalny bez H#: tests/oracle/run.sh uruchamia go jako zwykły sh).
+pub fn acquire_script(dir: string, pid: string, timeout_s: int) -> string is
+    let d: string = ft::sys::sq(dir)
+    return "mkdir -p \"$(dirname " + d + ")\" && end=$(( $(date +%s) + " + ft::text::istr(timeout_s) + " )); " +
+        "while ! mkdir " + d + " 2>/dev/null; do " +
+        "p=$(cat " + d + "/pid 2>/dev/null); " +
+        "if [ -n \"$p\" ]; then if ! kill -0 \"$p\" 2>/dev/null; then rm -rf " + d + "; continue; fi; " +
+        "elif [ -n \"$(find " + d + " -maxdepth 0 -mmin +60 2>/dev/null)\" ]; then rm -rf " + d + "; continue; fi; " +
+        "if [ \"$(date +%s)\" -ge \"$end\" ]; then echo \"blokada " + dir + " zajęta przez pid $p\" >&2; exit 1; fi; sleep 1; done; " +
+        "printf %s " + pid + " > " + d + "/pid"
+end
+
+;; "" = blokada zajęta; inaczej opis błędu.
+pub fn acquire(cache: string, timeout_s: int) -> string is
+    let r: sys::Exec = ft::sys::exec(acquire_script(lock_dir(cache), ft::text::istr(ft::sys::pid()), timeout_s))
+    if r.code == 0 is return "" end
+    let o: string = ft::text::trim(r.out)
+    if o == "" is return "nie można zająć blokady " + lock_dir(cache) end
+    return o
+end
+
+pub fn release(cache: string) is
+    ft::sys::rm_rf(lock_dir(cache))
+end
