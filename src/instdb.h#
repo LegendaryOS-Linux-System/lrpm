@@ -11,23 +11,48 @@ mod meta
 ;; Bloki wybieramy gawk-iem po kluczu "name TAB ver TAB rel TAB arch" (tryb keep) albo usuwamy po nazwie (tryb drop).
 
 fn blocks_awk() -> string is
-    return pure::aw("BEGIN@L@while((getline l<wants)>0) w[l]=1; close(wants); RS=@Q@</package>@Q@@R@ @L@ n=@Q@@Q@;ver=@Q@@Q@;rel=@Q@@Q@;arch=@Q@@Q@; if(match($0,/<name>[^<]*</)) n=substr($0,RSTART+6,RLENGTH-7); if(n==@Q@@Q@) next; if(match($0,/<arch>[^<]*</)) arch=substr($0,RSTART+6,RLENGTH-7); if(match($0,/<version [^>]*>/))@L@ v=substr($0,RSTART,RLENGTH); if(match(v,/ ver=@Q@[^@Q@]*@Q@/)) ver=substr(v,RSTART+6,RLENGTH-7); if(match(v,/ rel=@Q@[^@Q@]*@Q@/)) rel=substr(v,RSTART+6,RLENGTH-7) @R@ i=index($0,@Q@<package @Q@); if(i>0) $0=substr($0,i); key=n@Q@@T@@Q@ver@Q@@T@@Q@rel@Q@@T@@Q@arch; if(mode==@Q@keep@Q@)@L@ if(key in w) print $0 @Q@</package>@Q@ @R@ else@L@ if(!(n in w)) print $0 @Q@</package>@Q@ @R@ @R@")
+    return pure::aw("BEGIN@L@while((getline l<wants)>0) w[l]=1; close(wants); RS=@Q@</package>@Q@@R@ @L@ n=@Q@@Q@;ver=@Q@@Q@;rel=@Q@@Q@;arch=@Q@@Q@; if(match($0,/<name>[^<]*</)) n=substr($0,RSTART+6,RLENGTH-7); if(n==@Q@@Q@) next; if(match($0,/<arch>[^<]*</)) arch=substr($0,RSTART+6,RLENGTH-7); if(match($0,/<version [^>]*>/))@L@ v=substr($0,RSTART,RLENGTH); if(match(v,/ ver=@Q@[^@Q@]*@Q@/)) ver=substr(v,RSTART+6,RLENGTH-7); if(match(v,/ rel=@Q@[^@Q@]*@Q@/)) rel=substr(v,RSTART+6,RLENGTH-7) @R@ i=index($0,@Q@<package @Q@); if(i>0) $0=substr($0,i); key=n@Q@@T@@Q@ver@Q@@T@@Q@rel@Q@@T@@Q@arch; na=n@Q@@T@@Q@arch; if(mode==@Q@keep@Q@)@L@ if(key in w) print $0 @Q@</package>@Q@ @R@ else if(mode==@Q@dropkey@Q@)@L@ if(!(key in w)) print $0 @Q@</package>@Q@ @R@ else if(mode==@Q@droparch@Q@)@L@ if(!(na in w)) print $0 @Q@</package>@Q@ @R@ else@L@ if(!(n in w)) print $0 @Q@</package>@Q@ @R@ @R@")
+end
+
+;; Pary "name TAB arch" bloków z pliku (do wykreślenia starych wersji przy upgrade).
+fn names_arch_awk() -> string is
+    return pure::aw("BEGIN@L@RS=@Q@</package>@Q@@R@ @L@ n=@Q@@Q@;arch=@Q@@Q@; if(match($0,/<name>[^<]*</)) n=substr($0,RSTART+6,RLENGTH-7); if(n==@Q@@Q@) next; if(match($0,/<arch>[^<]*</)) arch=substr($0,RSTART+6,RLENGTH-7); print n@Q@@T@@Q@arch @R@")
 end
 
 ;; Zapisuje dokument installed.xml: nagłówek + bloki z pliku `blocks` + stopka.
 pub fn wrap(blocks: string, count: int, out: string) -> string is
     let head: string = pure::metadata_header(count)
-    let body: string = ""
-    if !ft::sys::write_text(out, head) is return "nie można zapisać " + out end
+    let part: string = out + ".new"
+    if !ft::sys::write_text(part, head) is return "nie można zapisać " + part end
     let mut e: string = ""
     if fs::exists(blocks) is
-        e = meta::run("cat " + ft::sys::sq(blocks) + " >> " + ft::sys::sq(out))
+        e = meta::run("cat " + ft::sys::sq(blocks) + " >> " + ft::sys::sq(part))
         if e != "" is return e end
     end
-    return meta::run("printf %s " + ft::sys::sq(pure::metadata_footer()) + " >> " + ft::sys::sq(out))
+    e = meta::run("printf %s " + ft::sys::sq(pure::metadata_footer()) + " >> " + ft::sys::sq(part))
+    if e != "" is return e end
+    return meta::run("mv -f " + ft::sys::sq(part) + " " + ft::sys::sq(out))
 end
 
 ;; Bloki wskazanych pakietów (wants: linie "name TAB ver TAB rel TAB arch") z primary.xml → dopisane do `out`.
+;; Dopisuje <file>…</file> z filelists.xml do bloków <package> (łączenie po pkgid = sha256 z primary).
+;; Argumenty gawk: 1) plik z blokami, 2) filelists.xml. Do pamięci trafiają tylko pliki wybranych pakietów.
+fn inject_files_awk() -> string is
+    return pure::aw("BEGIN@L@RS=@Q@</package>@Q@@R@ FILENAME==ARGV[1]@L@ if($0 !~ /<package/) next; n++; blk[n]=$0; id=@Q@@Q@; if(match($0,/<checksum type=@Q@sha256@Q@[^>]*>[0-9a-f]+/))@L@ id=substr($0,RSTART,RLENGTH); sub(/^.*>/,@Q@@Q@,id) @R@ ids[n]=id; want[id]=1; next @R@ @L@ if(match($0,/pkgid=@Q@[0-9a-f]+@Q@/))@L@ id=substr($0,RSTART+7,RLENGTH-8); if(id in want)@L@ f=@Q@@Q@; s=$0; while(match(s,/<file[^>]*>[^<]*<[/]file>/))@L@ f=f substr(s,RSTART,RLENGTH); s=substr(s,RSTART+RLENGTH) @R@ files[id]=f @R@ @R@ @R@ END@L@ for(i=1;i<=n;i++)@L@ b=blk[i]; id=ids[i]; if(id in files)@L@ p=index(b,@Q@</format>@Q@); if(p>0) b=substr(b,1,p-1) files[id] substr(b,p) @R@ print b @Q@</package>@Q@ @R@ @R@")
+end
+
+;; Jak extract_blocks, ale gdy `filelists` istnieje, bloki dostają listę plików (installed.xml jest wtedy spójny z
+;; repo wczytanym z filelists: Requires: /plik ma dostawcę także wśród ZAINSTALOWANYCH pakietów).
+pub fn extract_blocks_ex(primary: string, filelists: string, wants: string, out: string) -> string is
+    if filelists == "" || !fs::exists(filelists) is return extract_blocks(primary, wants, out) end
+    let tmp: string = out + ".blk"
+    let e: string = meta::run("gawk -v mode=keep -v wants=" + ft::sys::sq(wants) + " " + ft::sys::sq(blocks_awk()) + " " + ft::sys::sq(primary) + " > " + ft::sys::sq(tmp))
+    if e != "" is return e end
+    let e2: string = meta::run("gawk " + ft::sys::sq(inject_files_awk()) + " " + ft::sys::sq(tmp) + " " + ft::sys::sq(filelists) + " >> " + ft::sys::sq(out))
+    ft::sys::rm_f(tmp)
+    return e2
+end
+
 pub fn extract_blocks(primary: string, wants: string, out: string) -> string is
     return meta::run("gawk -v mode=keep -v wants=" + ft::sys::sq(wants) + " " + ft::sys::sq(blocks_awk()) + " " + ft::sys::sq(primary) + " >> " + ft::sys::sq(out))
 end
@@ -48,10 +73,58 @@ end
 
 ;; installed.xml + nowe bloki → nowy installed.xml (`out`).
 pub fn merge(old_xml: string, new_blocks: string, out: string) -> string is
+    return merge_ex(old_xml, new_blocks, [], [], out)
+end
+
+;; Pełna aktualizacja bazy po transakcji:
+;;   * `old_xml`        dotychczasowy installed.xml ("" / brak pliku = pusta baza),
+;;   * `new_blocks`     bloki <package> nowo instalowanych pakietów,
+;;   * `gone_keys`      klucze "name TAB ver TAB rel TAB arch" pakietów do wykreślenia (usunięte + zastępowane:
+;;                      Prepared.removals i Prepared.replaced przez pure::nevra_key),
+;;   * `multiversion`   nazwy pakietów instalowanych równolegle w wielu wersjach (np. kernel) — dla nich NIE
+;;                      wykreślamy starszych bloków po samej nazwie.
+;; Nowy blok o tej samej parze name+arch zastępuje stary (upgrade nie dubluje wpisu — inaczej solver
+;; widziałby dwie zainstalowane wersje). Wynik trafia do `out` atomowo (plik tymczasowy + mv).
+pub fn merge_ex(old_xml: string, new_blocks: string, gone_keys: [string], multiversion: [string], out: string) -> string is
     let tmp: string = out + ".all"
     let mut e: string = ""
-    if fs::exists(old_xml) is
-        e = meta::run("gawk -v mode=drop -v wants=/dev/null " + ft::sys::sq(blocks_awk()) + " " + ft::sys::sq(old_xml) + " > " + ft::sys::sq(tmp))
+    if old_xml != "" && fs::exists(old_xml) is
+        ;; 1) wykreśl pakiety usunięte/zastępowane (po pełnym kluczu)
+        let mut src: string = old_xml
+        if gone_keys.len() > 0 is
+            let gf: string = out + ".gone"
+            if !ft::sys::write_text(gf, pure::join(gone_keys, "\n") + "\n") is return "nie można zapisać " + gf end
+            e = meta::run("gawk -v mode=dropkey -v wants=" + ft::sys::sq(gf) + " " + ft::sys::sq(blocks_awk()) + " " + ft::sys::sq(src) + " > " + ft::sys::sq(out + ".step1"))
+            ft::sys::rm_f(gf)
+            if e != "" is return e end
+            src = out + ".step1"
+        end
+        ;; 2) wykreśl stare bloki o tej samej parze name+arch co nowe (poza multiversion)
+        let mut drop_na: string = ""
+        if fs::exists(new_blocks) is
+            let r: sys::Exec = ft::sys::exec("gawk " + ft::sys::sq(names_arch_awk()) + " " + ft::sys::sq(new_blocks))
+            drop_na = r.out
+        end
+        let mut keepn: int = 0
+        let mut mvset: string = ""
+        while keepn < multiversion.len() is
+            mvset = mvset + multiversion[keepn] + "\n"
+            keepn += 1
+        end
+        if drop_na != "" is
+            let nf: string = out + ".na"
+            if !ft::sys::write_text(nf, drop_na) is return "nie można zapisać " + nf end
+            let mf: string = out + ".mv"
+            if !ft::sys::write_text(mf, mvset) is return "nie można zapisać " + mf end
+            e = meta::run("grep -vxFf " + ft::sys::sq(mf) + " " + ft::sys::sq(nf) + " > " + ft::sys::sq(nf + ".f") + " ; true")
+            e = meta::run("gawk -v mode=droparch -v wants=" + ft::sys::sq(nf + ".f") + " " + ft::sys::sq(blocks_awk()) + " " + ft::sys::sq(src) + " > " + ft::sys::sq(tmp))
+            ft::sys::rm_f(nf)
+            ft::sys::rm_f(nf + ".f")
+            ft::sys::rm_f(mf)
+        else is
+            e = meta::run("gawk -v mode=drop -v wants=/dev/null " + ft::sys::sq(blocks_awk()) + " " + ft::sys::sq(src) + " > " + ft::sys::sq(tmp))
+        end
+        ft::sys::rm_f(out + ".step1")
     else is
         e = meta::run(": > " + ft::sys::sq(tmp))
     end
