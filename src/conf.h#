@@ -13,6 +13,11 @@ mod pure
 ;;
 ;; `$releasever` i `$basearch` są podstawiane. Priorytety repozytoriów: patrz docs/POLICY.md
 ;; (przy równym priorytecie solver wybiera najwyższą wersję ze wszystkich repo).
+;;   --> mirrorlist => https://…/mirrorlist?repo=…&arch=$basearch   ! zamiast/obok baseurl; kolejne lustra są próbowane
+;;   --> metalink => https://…/metalink?repo=…                      ! jak mirrorlist + weryfikacja sha256 repomd.xml
+;;   --> filelists => true  ! opcjonalnie: filelists.xml (zależności od plików spoza primary)
+;;   --> repo_gpgcheck => true  ! weryfikuje podpis GPG repomd.xml (repomd.xml.asc) kluczem z gpgkey
+;;   --> priority => 10     ! opcjonalnie, jak w dnf: mniejsza liczba = wyższy priorytet (1..999, domyślnie 99)
 
 pub struct Repo is
     pub name:     string
@@ -20,9 +25,23 @@ pub struct Repo is
     pub enabled:  bool
     pub gpgcheck: bool
     pub gpgkey:   string
+    pub repo_gpgcheck: bool ;; true = weryfikuj podpis GPG repodata/repomd.xml.asc kluczem z gpgkey (jak repo_gpgcheck w dnf; domyślnie false)
+    pub mirrorlist: string ;; opcjonalnie zamiast/obok baseurl: URL listy luster (tekst, jeden baseurl w wierszu)
+    pub metalink:   string ;; opcjonalnie: URL metalink (XML; zawiera też sha256 repomd.xml — weryfikowany)
+    pub filelists:  bool   ;; true = pobierz też filelists.xml (zależności od plików spoza primary; duże pobranie)
+    pub priority: int      ;; jak w dnf: mniejsza liczba = wyższy priorytet (1..999, domyślnie 99)
 end
 
 ;; Brak pliku / błąd składni → pusta lista (wołający używa `check`).
+fn has_repo(rs: [Repo], name: string) -> bool is
+    let mut i: int = 0
+    while i < rs.len() is
+        if rs[i].name == name is return true end
+        i += 1
+    end
+    return false
+end
+
 pub fn load(path: string, releasever: string, basearch: string) -> [Repo] is
     let keys: [string] = ft::api::hk_keys(path, "repos")
     let mut out: [Repo] = []
@@ -30,14 +49,24 @@ pub fn load(path: string, releasever: string, basearch: string) -> [Repo] is
     while i < keys.len() is
         let k: string = keys[i]
         i += 1
-        if pure::ends_with(k, ".baseurl") is
-            let name: string = k[0..k.len() - 8]
-            let url: string = pure::repo_vars(ft::api::hk_get(path, "repos", k, ""), releasever, basearch)
+        let mut sfx: int = 0
+        if pure::ends_with(k, ".baseurl") is sfx = 8 end
+        if pure::ends_with(k, ".mirrorlist") is sfx = 11 end
+        if pure::ends_with(k, ".metalink") is sfx = 9 end
+        if sfx > 0 is
+            let name: string = k[0..k.len() - sfx]
+            if has_repo(out, name) is continue end
+            let url: string = pure::repo_vars(ft::api::hk_get(path, "repos", name + ".baseurl", ""), releasever, basearch)
+            let ml: string = pure::repo_vars(ft::api::hk_get(path, "repos", name + ".mirrorlist", ""), releasever, basearch)
+            let mk: string = pure::repo_vars(ft::api::hk_get(path, "repos", name + ".metalink", ""), releasever, basearch)
             let key: string = pure::repo_vars(ft::api::hk_get(path, "repos", name + ".gpgkey", ""), releasever, basearch)
-            out.push(Repo { name: name, baseurl: url,
+            out.push(Repo { name: name, baseurl: url, mirrorlist: ml, metalink: mk,
+                filelists: ft::api::hk_get_bool(path, "repos", name + ".filelists", false),
                 enabled: ft::api::hk_get_bool(path, "repos", name + ".enabled", true),
                 gpgcheck: ft::api::hk_get_bool(path, "repos", name + ".gpgcheck", true),
-                gpgkey: key })
+                gpgkey: key,
+                repo_gpgcheck: ft::api::hk_get_bool(path, "repos", name + ".repo_gpgcheck", false),
+                priority: pure::parse_uint(ft::api::hk_get(path, "repos", name + ".priority", "99")) })
         end
     end
     return out
@@ -53,6 +82,9 @@ pub fn check(path: string, releasever: string, basearch: string) -> string is
     while i < rs.len() is
         if rs[i].enabled is on += 1 end
         if !pure::safe_name(rs[i].name) is return "repos: niepoprawna nazwa repozytorium '" + rs[i].name + "'" end
+        if rs[i].repo_gpgcheck && rs[i].gpgkey == "" is return "repos: repo_gpgcheck repozytorium '" + rs[i].name + "' wymaga gpgkey" end
+        if rs[i].baseurl == "" && rs[i].mirrorlist == "" && rs[i].metalink == "" is return "repos: repozytorium '" + rs[i].name + "' wymaga baseurl, mirrorlist albo metalink" end
+        if rs[i].priority < 1 || rs[i].priority > 999 is return "repos: priority repozytorium '" + rs[i].name + "' musi być liczbą 1..999" end
         i += 1
     end
     if on == 0 is return path + ": brak włączonych repozytoriów w [repos]" end
