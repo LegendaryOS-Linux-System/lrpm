@@ -22,11 +22,12 @@ pub struct Solution is
     pub steps:    [pure::Step]
     pub removals: [string]   ;; NEVRA pakietów do usunięcia (bez atrap)
     pub actions:  [string]   ;; "rodzaj TAB nevra": install|upgrade|downgrade|reinstall|change|obsoletes|erase
+    pub replaced: [string]   ;; NEVRA ZAINSTALOWANYCH pakietów zastępowanych przez transakcję (upgrade/downgrade/change/obsoleted) — do wykreślenia z installed.xml
     pub warnings: [string]   ;; np. specyfikacja, która nic nie dopasowała
 end
 
 fn fail(msg: string) -> Solution is
-    return Solution { ok: false, error: msg, problems: [], steps: [], removals: [], actions: [], warnings: [] }
+    return Solution { ok: false, error: msg, problems: [], steps: [], removals: [], actions: [], replaced: [], warnings: [] }
 end
 
 ;; Opcje solvera (tokeny): allow-downgrade allow-archchange allow-vendorchange allow-uninstall keep-orphans
@@ -66,7 +67,7 @@ fn has_opt(opts: [string], o: string) -> bool is
     return false
 end
 
-fn opt_values(opts: [string], key: string) -> [string] is
+pub fn opt_values(opts: [string], key: string) -> [string] is
     let mut out: [string] = []
     let mut i: int = 0
     while i < opts.len() is
@@ -141,6 +142,22 @@ pub fn check_spec(spec: string) -> string is
     return ""
 end
 
+;; Najwyższy EVR pakietu `name` (we wszystkich repo, także @installed), który pasuje do wersji bez release `ver`
+;; (pure::evr_matches). "" gdy żaden nie pasuje. Wywoływać po create_whatprovides nie trzeba — używa tylko nazw.
+fn best_evr_for(p: int, name: string, ver: string) -> string is
+    let ids: [i32] = sv::select::find(p, name, 1)
+    let mut best: string = ""
+    let mut i: int = 0
+    while i < ids.len() is
+        let e: string = sv::pool::solvable_evr(p, ids[i])
+        if pure::evr_matches(e, ver) is
+            if best == "" || sv::pool::evr_compare_str(p, e, best) > 0 is best = e end
+        end
+        i += 1
+    end
+    return best
+end
+
 ;; Dokłada job (action: 256 install, 512 erase, 768 update, 1536 lock, 3072 favor, 3328 disfavor, 1280 multiversion;
 ;; extra: bity 65536 weak, 262144 cleandeps, 1048576 forcebest). Zwraca liczbę dodanych jobów (0 = nic nie pasuje).
 fn add_job(jobs: int, p: int, spec: string, action: int, extra: int) -> int is
@@ -152,8 +169,15 @@ fn add_job(jobs: int, p: int, spec: string, action: int, extra: int) -> int is
     end
     let o: [int] = find_op(spec)
     if o[0] > 0 is
-        let nid: i32 = sv::pool::str_to_id(p, spec[0..o[0]], true)
-        let eid: i32 = sv::pool::str_to_id(p, spec[o[0] + o[1]..spec.len()], true)
+        let sname: string = spec[0..o[0]]
+        let mut sver: string = spec[o[0] + o[1]..spec.len()]
+        ;; libsolv: "= 1.5" NIE pasuje do "1.5-1" (sprawdzone na libsolv 0.7) — podstawiamy pełny EVR najwyższego pasującego pakietu
+        if o[2] == 2 && pure::find(sver, "-") < 0 is
+            sver = best_evr_for(p, sname, sver)
+            if sver == "" is return 0 end
+        end
+        let nid: i32 = sv::pool::str_to_id(p, sname, true)
+        let eid: i32 = sv::pool::str_to_id(p, sver, true)
         let rel: i32 = sv::pool::rel_to_id(p, nid, eid, o[2])
         sv::queue::push2(jobs, 2 + action + extra, rel)
         return 1
@@ -284,6 +308,7 @@ pub fn resolve_req(cache: string, repos: [conf::Repo], pol: policy::Policy, arch
                 return fail("brak metadanych repo '" + repos[i].name + "' — uruchom synchronizację (lpm sync)")
             end
             let h: int = sv::repo::new(p, repos[i].name)
+            sv::repo::set_priority(h, 1000 - repos[i].priority, 0)   ;; libsolv: większa liczba = wyższy priorytet
             let r1 = sv::repo::add_rpmmd_file(p, h, px)
             if !sv::result::is_ok(r1) is
                 let m1: string = sv::result::error_message(r1)
@@ -291,6 +316,17 @@ pub fn resolve_req(cache: string, repos: [conf::Repo], pol: policy::Policy, arch
                 return fail("repo " + repos[i].name + ": " + m1)
             end
             sv::repo::finalize(h)
+            ;; opcjonalne filelists.xml (repos.hk: filelists => true) — zależności od plików spoza primary
+            let fx: string = meta::filelists_xml(cache, repos[i].name)
+            if repos[i].filelists && fs::exists(fx) is
+                let rf = sv::repo::add_rpmmd_filelists(p, h, fx)
+                if !sv::result::is_ok(rf) is
+                    let mf: string = sv::result::error_message(rf)
+                    sv::pool::destroy(p)
+                    return fail("repo " + repos[i].name + " (filelists): " + mf)
+                end
+                sv::repo::finalize(h)
+            end
             handles.push(h)
         end
         i += 1
@@ -315,6 +351,7 @@ pub fn resolve_req(cache: string, repos: [conf::Repo], pol: policy::Policy, arch
         handles.push(hs)
     end
 
+    sv::pool::add_file_provides(p)   ;; Requires: /plik → dostawca z filelists (no-op bez filelists)
     sv::pool::create_whatprovides(p)
     let jobs: int = sv::queue::new()
     let mut w: int = 0
@@ -375,10 +412,11 @@ pub fn resolve_req(cache: string, repos: [conf::Repo], pol: policy::Policy, arch
         sv::queue::destroy(jobs)
         sv::solver::destroy(s)
         sv::pool::destroy(p)
-        return Solution { ok: false, error: "nie da się rozwiązać zależności", problems: probs, steps: [], removals: [], actions: [], warnings: warns }
+        return Solution { ok: false, error: "nie da się rozwiązać zależności", problems: probs, steps: [], removals: [], actions: [], replaced: [], warnings: warns }
     end
     let plan = sv::transaction::build_plan(p, s)
     let lines: [string] = sv::transaction::plan_lines(plan)
+    let rep_lines: [string] = sv::transaction::replaced_lines(p, s)
     sv::queue::destroy(jobs)
     sv::solver::destroy(s)
     let mut z: int = 0
@@ -405,6 +443,13 @@ pub fn resolve_req(cache: string, repos: [conf::Repo], pol: policy::Policy, arch
             actions.push("erase" + pure::tab() + pl[1])
         end
     end
+    let mut replaced: [string] = []
+    let mut rl: int = 0
+    while rl < rep_lines.len() is
+        let rp: [string] = pure::split_plan_line(rep_lines[rl])
+        rl += 1
+        if !pure::starts_with(rp[1], pure::stub_prefix()) is replaced.push(rp[1]) end
+    end
     let found: [pure::Step] = lookup(cache, repos, nevras)
     let mut steps: [pure::Step] = []
     let mut f: int = 0
@@ -426,5 +471,5 @@ pub fn resolve_req(cache: string, repos: [conf::Repo], pol: policy::Policy, arch
         end
         n += 1
     end
-    return Solution { ok: true, error: "", problems: [], steps: pure::order_steps(steps), removals: removals, actions: actions, warnings: warns }
+    return Solution { ok: true, error: "", problems: [], steps: pure::order_steps(steps), removals: removals, actions: actions, replaced: replaced, warnings: warns }
 end
