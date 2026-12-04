@@ -40,4 +40,29 @@ Nazwy są walidowane (`pure::safe_name`) — trafiają do poleceń i XML.
 
 ## Priorytety repozytoriów
 satsolv przy równym priorytecie wybiera **najwyższą wersję ze wszystkich repo** (np. `updates` wygrywa z `fedora`).
-Pole priorytetu per repo nie jest jeszcze obsługiwane (wymaga `i32` w `repo::set_priority` — ROADMAP).
+Źródła metadanych per repo (co najmniej jedno z `baseurl`, `mirrorlist`, `metalink`):
+
+```
+[repos]
+-> fedora
+--> metalink  => https://mirrors.fedoraproject.org/metalink?repo=fedora-$releasever&arch=$basearch
+--> filelists => true        ! opcjonalnie: zależności od plików spoza primary
+```
+
+`mirrorlist` to tekst z jednym baseurl w wierszu; `metalink` to XML (z niego brane są adresy i sha256 `repomd.xml`, który jest weryfikowany;
+lustro z innym repomd jest odrzucane). Próbowanych jest maks. 5 adresów; zwycięzca trafia do `meta/<repo>/baseurl.chosen`.
+
+`repo_gpgcheck => true` (wymaga `gpgkey`, `gpg` i `gpgv`) weryfikuje podpis `repodata/repomd.xml.asc`; klucze trafiają do własnego
+pęku w `<cache>/gpg/<repo>`, a repo bez poprawnego podpisu (lub z podmienionym repomd) jest odrzucane — przy mirrorlist/metalink
+próbowane jest następne lustro. Niezależne od `gpgcheck` (podpisy pakietów RPM).
+
+Opcjonalne pole `priority` per repo (jak w dnf: **mniejsza liczba = wyższy priorytet**, zakres 1..999, domyślnie 99):
+
+```
+[repo.updates]
+-> baseurl  => https://…
+-> priority => 10
+```
+
+lrpm mapuje je na `repo::set_priority(h, 1000 - priority, 0)`. Repo o wyższym priorytecie wygrywa nawet z niższą wersją
+(zweryfikowane: `tests/oracle/run.sh`, sekcja „priorytety repo”). Przy równych priorytetach obowiązuje najwyższa wersja.
