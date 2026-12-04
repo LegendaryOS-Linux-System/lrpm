@@ -1,0 +1,151 @@
+use "std -> test" from "test"
+use "std -> fs" from "fs"
+use "bit -> libfasttree" from "ft"
+use "bit -> satsolv" from "sv"
+mod pure
+mod lpath
+mod conf
+mod policy
+mod lock
+mod meta
+mod instdb
+mod solve
+mod fetch
+mod extract
+mod sysusers
+mod hooks
+mod txn
+
+;; Testy z PRAWDZIWYM plikiem .rpm: rpmbuild buduje pakiet, createrepo_c robi prawdziwe metadane rpm-md,
+;; lrpm pobiera (z failoverem luster), weryfikuje sha256/podpis GPG i rozpakowuje do roota.
+;; Gdy brak narzędzi (rpmbuild, createrepo_c, rpmsign, gpg) testy kończą się bez błędu — CI instaluje: rpm createrepo-c gnupg.
+
+fn have_tools() -> bool is
+    return ft::sys::have_tool("rpmbuild") && ft::sys::have_tool("createrepo_c") && ft::sys::have_tool("rpmsign") && ft::sys::have_tool("gpg") && ft::sys::have_tool("rpmkeys") && ft::sys::have_tool("bsdtar")
+end
+
+fn work(tag: string) -> string is
+    let w: string = "/tmp/lrpm-rpm-" + tag + "-" + ft::text::istr(ft::sys::pid())
+    ft::sys::rm_rf(w)
+    ft::sys::mkdir_p(w)
+    return w
+end
+
+;; Buduje lrpmhello-1.2-3.noarch.rpm do <w>/rpms/ (opcjonalnie podpisany kluczem z homedir `g`).
+fn build_rpm(w: string, g: string) is
+    let spec: string = "Name: lrpmhello\nVersion: 1.2\nRelease: 3\nSummary: lrpm test\nLicense: MIT\nBuildArch: noarch\n%description\ntest\n%install\nmkdir -p %buildroot/usr/share/lrpmhello\necho hello-from-rpm > %buildroot/usr/share/lrpmhello/hello.txt\n%files\n/usr/share/lrpmhello/hello.txt\n"
+    ft::sys::mkdir_p(w + "/rb/SPECS")
+    test::assert_true(ft::sys::write_text(w + "/rb/SPECS/t.spec", spec))
+    let b: sys::Exec = ft::sys::exec("rpmbuild --define '_topdir " + w + "/rb' -bb " + w + "/rb/SPECS/t.spec >/dev/null 2>&1")
+    test::assert_true(b.code == 0)
+    ft::sys::mkdir_p(w + "/rpms")
+    ft::sys::exec("cp " + w + "/rb/RPMS/noarch/*.rpm " + w + "/rpms/")
+    if g != "" is
+        let s: sys::Exec = ft::sys::exec("rpmsign --define '_gpg_path " + g + "' --define '_gpg_name lrpm test' --define '__gpg /usr/bin/gpg' --addsign " + w + "/rpms/*.rpm >/dev/null 2>&1")
+        test::assert_true(s.code == 0)
+    end
+end
+
+;; <w>/<name>/ = repo z prawdziwymi metadanymi i kopią rpm-a.
+fn make_repo(w: string, name: string) is
+    ft::sys::mkdir_p(w + "/" + name)
+    ft::sys::exec("cp " + w + "/rpms/*.rpm " + w + "/" + name + "/")
+    let c: sys::Exec = ft::sys::exec("createrepo_c " + w + "/" + name + " >/dev/null 2>&1")
+    test::assert_true(c.code == 0)
+end
+
+fn request(w: string, hk: string, tag: string, want: [string], installed: string) -> txn::Request is
+    let rf: string = ft::text::path_join(w, "repos-" + tag + ".hk")
+    test::assert_true(ft::sys::write_text(rf, hk))
+    return txn::Request { cache: ft::text::path_join(w, "cache-" + tag), repos_file: rf, policy_file: "", releasever: "43", arch: "x86_64",
+        installed_xml: installed, want: want, erase: [], update: [], mode: "", opts: [] }
+end
+
+#[test]
+fn rpm_real_download_install_and_idempotent() is
+    if !have_tools() is return end
+    let w: string = work("inst")
+    build_rpm(w, "")
+    make_repo(w, "repoB")
+    let hk: string = "[repos]\n-> t\n--> baseurl => file://" + w + "/repoB\n--> gpgcheck => false\n"
+    let rq: txn::Request = request(w, hk, "a", ["lrpmhello"], "")
+    let p: txn::Prepared = txn::prepare(rq, true)
+    test::assert_true(p.ok)
+    test::assert_true(p.steps.len() == 1 && p.files.len() == 1 && fs::exists(p.files[0]))
+    let root: string = ft::text::path_join(w, "root")
+    ft::sys::mkdir_p(root)
+    let inst: txn::Installed = txn::install_into(root, p, rq)
+    test::assert_true(inst.error == "")
+    test::assert_true(ft::text::trim(fs::read(root + "/usr/share/lrpmhello/hello.txt")) == "hello-from-rpm")
+    let db: string = root + "/usr/share/legendaryos/installed.xml"
+    test::assert_true(fs::exists(db) && pure::find(fs::read(db), "<name>lrpmhello</name>") >= 0)
+    ;; druga transakcja widzi pakiet jako zainstalowany → nic do zrobienia
+    let again: txn::Prepared = txn::prepare(request(w, hk, "b", ["lrpmhello"], db), true)
+    test::assert_true(again.ok)
+    test::assert_true(again.steps.len() == 0)
+    ft::sys::rm_rf(w)
+end
+
+#[test]
+fn rpm_download_fails_over_to_next_mirror() is
+    if !have_tools() is return end
+    let w: string = work("fo")
+    build_rpm(w, "")
+    make_repo(w, "good")
+    make_repo(w, "badcopy")
+    ;; lustro A: metadane poprawne, ale plik .rpm uszkodzony (sha256 się nie zgadza)
+    ft::sys::exec("head -c 200 " + w + "/good/lrpmhello-1.2-3.noarch.rpm > " + w + "/badcopy/lrpmhello-1.2-3.noarch.rpm")
+    ;; lustro 0: nieistniejące, A: uszkodzone, B: dobre
+    test::assert_true(ft::sys::write_text(w + "/mirrors.txt", "file:///nie/istnieje/\nfile://" + w + "/badcopy/\nfile://" + w + "/good/\n"))
+    let hk: string = "[repos]\n-> t\n--> mirrorlist => file://" + w + "/mirrors.txt\n--> gpgcheck => false\n"
+    let p: txn::Prepared = txn::prepare(request(w, hk, "a", ["lrpmhello"], ""), true)
+    test::assert_true(p.ok)
+    let sh: sys::Exec = ft::sys::exec("sha256sum " + p.files[0] + " | cut -d' ' -f1")
+    test::assert_true(ft::text::trim(sh.out) == p.steps[0].sha256)       ;; plik pochodzi z dobrego lustra
+    ft::sys::rm_rf(w)
+end
+
+#[test]
+fn rpm_download_error_when_every_mirror_is_bad() is
+    if !have_tools() is return end
+    let w: string = work("allbad")
+    build_rpm(w, "")
+    make_repo(w, "badcopy")
+    make_repo(w, "meta")
+    ft::sys::exec("head -c 200 " + w + "/meta/lrpmhello-1.2-3.noarch.rpm > " + w + "/badcopy/lrpmhello-1.2-3.noarch.rpm")
+    ;; metadane z "meta", ale oba lustra z plikami mają uszkodzony rpm
+    ft::sys::exec("cp " + w + "/badcopy/lrpmhello-1.2-3.noarch.rpm " + w + "/meta/lrpmhello-1.2-3.noarch.rpm")
+    test::assert_true(ft::sys::write_text(w + "/mirrors.txt", "file://" + w + "/meta/\nfile://" + w + "/badcopy/\n"))
+    let hk: string = "[repos]\n-> t\n--> mirrorlist => file://" + w + "/mirrors.txt\n--> gpgcheck => false\n"
+    let p: txn::Prepared = txn::prepare(request(w, hk, "a", ["lrpmhello"], ""), true)
+    test::assert_true(!p.ok)
+    test::assert_true(pure::find(p.error, "z żadnego") >= 0)
+    ft::sys::rm_rf(w)
+end
+
+#[test]
+fn rpm_gpgcheck_signed_ok_unsigned_rejected() is
+    if !have_tools() is return end
+    let w: string = work("gpg")
+    let g: string = w + "/gnupg"
+    ft::sys::mkdir_p(g)
+    ft::sys::exec("chmod 700 " + g)
+    let k: sys::Exec = ft::sys::exec("gpg --homedir " + g + " --batch --no-tty --passphrase '' --quick-generate-key 'lrpm test <t@example.org>' default default never >/dev/null 2>&1; gpg --homedir " + g + " --batch --armor --export > " + w + "/key.asc")
+    test::assert_true(k.code == 0)
+    let hk: string = "[repos]\n-> t\n--> baseurl => file://" + w + "/repo\n--> gpgcheck => true\n--> gpgkey => file://" + w + "/key.asc\n"
+    ;; niepodpisany → odrzucony
+    build_rpm(w, "")
+    make_repo(w, "repo")
+    let bad: txn::Prepared = txn::prepare(request(w, hk, "a", ["lrpmhello"], ""), true)
+    test::assert_true(!bad.ok)
+    test::assert_true(pure::find(bad.error, "podpis") >= 0 || pure::find(bad.error, "GPG") >= 0)
+    ;; podpisany → przechodzi
+    ft::sys::rm_rf(w + "/rpms")
+    ft::sys::rm_rf(w + "/repo")
+    build_rpm(w, g)
+    make_repo(w, "repo")
+    let good: txn::Prepared = txn::prepare(request(w, hk, "b", ["lrpmhello"], ""), true)
+    test::assert_true(good.ok)
+    test::assert_true(good.files.len() == 1)
+    ft::sys::rm_rf(w)
+end
