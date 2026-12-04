@@ -1,0 +1,207 @@
+use "std -> test" from "test"
+use "std -> fs" from "fs"
+use "bit -> libfasttree" from "ft"
+use "bit -> satsolv" from "sv"
+mod pure
+mod lpath
+mod conf
+mod policy
+mod lock
+mod meta
+mod instdb
+mod solve
+mod fetch
+mod extract
+mod sysusers
+mod hooks
+mod txn
+
+;; Testy end-to-end przez PRAWDZIWE API lrpm: sync (file://), solver (libsolv), mirrorlist, metalink, filelists,
+;; commit_db. Repo generuje tests/oracle/gen_repo.py (python3) — uruchamiaj z korzenia projektu (`bit test`).
+
+fn gen(tag: string) -> string is
+    let w: string = "/tmp/lrpm-e2e-" + tag + "-" + ft::text::istr(ft::sys::pid())
+    ft::sys::rm_rf(w)
+    ft::sys::mkdir_p(w)
+    let r: sys::Exec = ft::sys::exec("python3 tests/oracle/gen_repo.py " + w)
+    test::assert_true(r.code == 0)
+    return w
+end
+
+fn request(w: string, repos_hk: string, want: [string]) -> txn::Request is
+    let rf: string = ft::text::path_join(w, "repos-" + ft::text::istr(want.len()) + "-" + ft::text::istr(ft::sys::now_ms()) + ".hk")
+    test::assert_true(ft::sys::write_text(rf, repos_hk))
+    return txn::Request { cache: ft::text::path_join(w, "cache"), repos_file: rf, policy_file: "", releasever: "43", arch: "x86_64",
+        installed_xml: "", want: want, erase: [], update: [], mode: "", opts: [] }
+end
+
+fn has_step(p: txn::Prepared, name: string) -> bool is
+    let mut i: int = 0
+    while i < p.steps.len() is
+        if p.steps[i].name == name is return true end
+        i += 1
+    end
+    return false
+end
+
+#[test]
+fn e2e_plain_baseurl_plan() is
+    let w: string = gen("plain")
+    let p: txn::Prepared = txn::prepare(request(w, "[repos]\n-> t\n--> baseurl => file://" + w + "/repo\n--> gpgcheck => false\n", ["app"]), false)
+    test::assert_true(p.ok)
+    test::assert_true(has_step(p, "app") && has_step(p, "libfoo"))
+    ft::sys::rm_rf(w)
+end
+
+#[test]
+fn e2e_version_without_release() is
+    let w: string = gen("ver")
+    let p: txn::Prepared = txn::prepare(request(w, "[repos]\n-> t\n--> baseurl => file://" + w + "/repo\n--> gpgcheck => false\n", ["libfoo=1.5"]), false)
+    test::assert_true(p.ok)
+    test::assert_true(p.steps.len() == 1 && p.steps[0].ver == "1.5")
+    ft::sys::rm_rf(w)
+end
+
+#[test]
+fn e2e_mirrorlist_falls_back_to_working_mirror() is
+    let w: string = gen("ml")
+    test::assert_true(ft::sys::write_text(ft::text::path_join(w, "mirrors.txt"), "# lustra\nfile:///nie/istnieje/\nfile://" + w + "/repo/\n"))
+    let rq: txn::Request = request(w, "[repos]\n-> t\n--> mirrorlist => file://" + w + "/mirrors.txt\n--> gpgcheck => false\n", ["app"])
+    let p: txn::Prepared = txn::prepare(rq, false)
+    test::assert_true(p.ok)
+    test::assert_true(has_step(p, "libfoo"))
+    let repos: [conf::Repo] = meta::resolved(rq.cache, conf::load(rq.repos_file, "43", "x86_64"))
+    test::assert_true(repos[0].baseurl == "file://" + w + "/repo/")   ;; wybrane lustro, nie baseurl z pliku
+    ft::sys::rm_rf(w)
+end
+
+fn write_metalink(w: string, sha: string) is
+    let u: string = "file://" + w + "/repo/repodata/repomd.xml"
+    let x: string = "<?xml version=\"1.0\"?>\n<metalink version=\"3.0\"><files><file name=\"repomd.xml\"><verification><hash type=\"sha256\">" + sha + "</hash></verification><resources><url protocol=\"file\" preference=\"100\">" + u + "</url></resources></file></files></metalink>\n"
+    test::assert_true(ft::sys::write_text(ft::text::path_join(w, "metalink.xml"), x))
+end
+
+#[test]
+fn e2e_metalink_verifies_repomd_hash() is
+    let w: string = gen("mk")
+    let sh: sys::Exec = ft::sys::exec("sha256sum " + w + "/repo/repodata/repomd.xml | cut -d' ' -f1")
+    let hk: string = "[repos]\n-> t\n--> metalink => file://" + w + "/metalink.xml\n--> gpgcheck => false\n"
+    ;; poprawny hash → sync OK, plan OK
+    write_metalink(w, ft::text::trim(sh.out))
+    let good: txn::Prepared = txn::prepare(request(w, hk, ["app"]), false)
+    test::assert_true(good.ok)
+    test::assert_true(has_step(good, "libfoo"))
+    ;; zły hash (lustro z innym repomd) → odrzucone z komunikatem o sha256
+    ft::sys::rm_rf(ft::text::path_join(w, "cache"))
+    write_metalink(w, "0000000000000000000000000000000000000000000000000000000000000000")
+    let bad: txn::Prepared = txn::prepare(request(w, hk + "\n", ["app"]), false)
+    test::assert_true(!bad.ok)
+    test::assert_true(pure::find(bad.error, "sha256") >= 0)
+    ;; brak źródła → czytelny błąd, nie panika
+    let none: txn::Prepared = txn::prepare(request(w, "[repos]\n-> t\n--> metalink => file://" + w + "/nie-ma.xml\n--> gpgcheck => false\n", ["app"]), false)
+    test::assert_true(!none.ok)
+    test::assert_true(pure::find(none.error, "baseurl/mirrorlist/metalink") >= 0)
+    ft::sys::rm_rf(w)
+end
+
+#[test]
+fn e2e_filelists_resolve_file_requires() is
+    let w: string = gen("fl")
+    let no: txn::Prepared = txn::prepare(request(w, "[repos]\n-> t\n--> baseurl => file://" + w + "/repo4\n--> gpgcheck => false\n", ["needsfile"]), false)
+    test::assert_true(!no.ok)        ;; bez filelists: nothing provides /opt/special/file
+    let yes: txn::Prepared = txn::prepare(request(w, "[repos]\n-> t\n--> baseurl => file://" + w + "/repo4\n--> filelists => true\n--> gpgcheck => false\n", ["needsfile"]), false)
+    test::assert_true(yes.ok)
+    test::assert_true(has_step(yes, "filepkg") && has_step(yes, "needsfile"))
+    ft::sys::rm_rf(w)
+end
+
+#[test]
+fn e2e_commit_db_upgrade_and_remove() is
+    let w: string = gen("db")
+    let inst: string = ft::text::path_join(w, "installed.xml")
+    let wf: string = ft::text::path_join(w, "wants.tsv")
+    let blocks: string = ft::text::path_join(w, "blocks.xml")
+    ft::sys::exec("zcat " + w + "/repo/repodata/primary.xml.gz > " + w + "/primary.xml")
+    test::assert_true(ft::sys::write_text(wf, "app" + pure::tab() + "2.0" + pure::tab() + "1" + pure::tab() + "x86_64\n"))
+    test::assert_true(instdb::extract_blocks(ft::text::path_join(w, "primary.xml"), wf, blocks) == "")
+    let p: txn::Prepared = txn::Prepared { ok: true, error: "", problems: [], steps: [pure::Step { name: "app", epoch: "0", ver: "2.0", rel: "1", arch: "x86_64", repo: "t", location: "x", sha256: "x", size: 1 }],
+        files: [], blocks: blocks, removals: ["libold-1.0-1.x86_64"], actions: [], replaced: ["app-1.0-1.x86_64"], warnings: [] }
+    test::assert_true(txn::commit_db(inst, p, []) == "")
+    let out: string = fs::read(inst)
+    test::assert_true(pure::find(out, "<name>app</name>") >= 0)
+    test::assert_true(pure::find(out, "ver=\"2.0\"") >= 0)
+    test::assert_true(pure::find(out, "ver=\"1.0\" rel=\"1\"/><checksum type=\"sha256\" pkgid=\"YES\">" + "x") < 0)
+    let cnt: sys::Exec = ft::sys::exec("grep -c '<name>app</name>' " + inst)
+    test::assert_true(ft::text::trim(cnt.out) == "1")                       ;; upgrade nie dubluje wpisu
+    test::assert_true(pure::find(out, "<name>libold</name>") < 0)           ;; usunięty
+    test::assert_true(pure::find(out, "<name>libfoo</name>") >= 0)          ;; reszta bazy zachowana
+    ft::sys::rm_rf(w)
+end
+
+;; ── repo_gpgcheck: podpis GPG repomd.xml ──
+fn make_signing_key(w: string) -> string is
+    let g: string = ft::text::path_join(w, "gnupg-src")
+    ft::sys::mkdir_p(g)
+    ft::sys::exec("chmod 700 " + g)
+    let r: sys::Exec = ft::sys::exec("gpg --homedir " + g + " --batch --no-tty --passphrase '' --quick-generate-key 'lrpm test <t@example.org>' default default never 2>&1")
+    test::assert_true(r.code == 0)
+    let k: sys::Exec = ft::sys::exec("gpg --homedir " + g + " --batch --armor --export > " + w + "/key.asc")
+    test::assert_true(k.code == 0)
+    return g
+end
+
+fn sign_repomd(w: string, g: string) is
+    let s: sys::Exec = ft::sys::exec("rm -f " + w + "/repo/repodata/repomd.xml.asc; gpg --homedir " + g + " --batch --no-tty --armor --detach-sign -o " + w + "/repo/repodata/repomd.xml.asc " + w + "/repo/repodata/repomd.xml 2>&1")
+    test::assert_true(s.code == 0)
+end
+
+#[test]
+fn e2e_repo_gpgcheck_accepts_valid_and_rejects_tampered_or_unsigned() is
+    let w: string = gen("gpg")
+    let g: string = make_signing_key(w)
+    let hk: string = "[repos]\n-> t\n--> baseurl => file://" + w + "/repo\n--> gpgcheck => false\n--> repo_gpgcheck => true\n--> gpgkey => file://" + w + "/key.asc\n"
+    ;; bez podpisu → odrzucone
+    let unsigned: txn::Prepared = txn::prepare(request(w, hk, ["app"]), false)
+    test::assert_true(!unsigned.ok)
+    ;; poprawny podpis → OK
+    sign_repomd(w, g)
+    ft::sys::rm_rf(ft::text::path_join(w, "cache"))
+    let good: txn::Prepared = txn::prepare(request(w, hk + "\n", ["app"]), false)
+    test::assert_true(good.ok)
+    test::assert_true(has_step(good, "libfoo"))
+    ;; repomd zmieniony PO podpisaniu → odrzucone, błąd wspomina podpis
+    ft::sys::exec("echo '<!-- podmiana -->' >> " + w + "/repo/repodata/repomd.xml")
+    ft::sys::rm_rf(ft::text::path_join(w, "cache"))
+    let bad: txn::Prepared = txn::prepare(request(w, hk + "\n\n", ["app"]), false)
+    test::assert_true(!bad.ok)
+    test::assert_true(pure::find(bad.error, "podpis") >= 0)
+    ft::sys::rm_rf(w)
+end
+
+#[test]
+fn e2e_flat_rows_commit_removes_replaced_and_removed() is
+    let w: string = gen("flat")
+    let rf: string = ft::text::path_join(w, "repos-flat.hk")
+    test::assert_true(ft::sys::write_text(rf, "[repos]\n-> t\n--> baseurl => file://" + w + "/repo\n--> gpgcheck => false\n"))
+    let inst: string = ft::text::path_join(w, "installed.xml")
+    let rows: [string] = txn::flat_solve(ft::text::path_join(w, "cache"), rf, "", "43", "x86_64", inst, [], [], [], "update-all", [], false)
+    let mut has_x: bool = false
+    let mut i: int = 0
+    while i < rows.len() is
+        if pure::starts_with(rows[i], "X" + pure::tab() + "app-1.0-1.x86_64") is has_x = true end
+        i += 1
+    end
+    test::assert_true(has_x)                                    ;; upgrade zgłasza stary NEVRA w wierszu X
+    test::assert_true(txn::flat_commit_rows(inst, rows, []) == "")
+    let out: string = fs::read(inst)
+    let cnt: sys::Exec = ft::sys::exec("grep -c '<name>app</name>' " + inst)
+    test::assert_true(ft::text::trim(cnt.out) == "1")                 ;; stary app-1.0 zastąpiony przez app-2.0, bez duplikatu
+    test::assert_true(pure::find(out, "ver=\"2.0\"") >= 0)
+    test::assert_true(pure::find(out, "<name>libold</name>") < 0)    ;; usunięty (obsoleted)
+    test::assert_true(pure::find(out, "<name>oldthing</name>") >= 0) ;; reszta bazy nietknięta
+    ;; plan z błędem nie rusza bazy
+    let before: string = fs::read(inst)
+    test::assert_true(txn::flat_commit_rows(inst, ["E" + pure::tab() + "boom"], []) != "")
+    test::assert_true(fs::read(inst) == before)
+    ft::sys::rm_rf(w)
+end
