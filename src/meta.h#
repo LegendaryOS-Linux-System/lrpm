@@ -14,12 +14,12 @@ mod conf
 
 ;; Jeden rekord = jeden <package>…</package>.
 fn index_awk() -> string is
-    return pure::aw("BEGIN@L@RS=@Q@</package>@Q@@R@ @L@ n=@Q@@Q@;ep=@Q@0@Q@;ver=@Q@@Q@;rel=@Q@@Q@;arch=@Q@@Q@;loc=@Q@@Q@;sum=@Q@@Q@;sz=@Q@0@Q@; if(match($0,/<name>[^<]*</)) n=substr($0,RSTART+6,RLENGTH-7); if(n==@Q@@Q@) next; if(match($0,/<arch>[^<]*</)) arch=substr($0,RSTART+6,RLENGTH-7); if(match($0,/<version [^>]*>/))@L@ v=substr($0,RSTART,RLENGTH); if(match(v,/epoch=@Q@[^@Q@]*@Q@/)) ep=substr(v,RSTART+7,RLENGTH-8); if(match(v,/ ver=@Q@[^@Q@]*@Q@/)) ver=substr(v,RSTART+6,RLENGTH-7); if(match(v,/ rel=@Q@[^@Q@]*@Q@/)) rel=substr(v,RSTART+6,RLENGTH-7) @R@ if(match($0,/<checksum type=@Q@sha256@Q@[^>]*>[0-9a-f]+/))@L@ s=substr($0,RSTART,RLENGTH); sub(/^.*>/,@Q@@Q@,s); sum=s @R@ if(match($0,/<location href=@Q@[^@Q@]*@Q@/)) loc=substr($0,RSTART+16,RLENGTH-17); if(match($0,/<size package=@Q@[0-9]+@Q@/)) sz=substr($0,RSTART+15,RLENGTH-16); print n@Q@@T@@Q@ep@Q@@T@@Q@ver@Q@@T@@Q@rel@Q@@T@@Q@arch@Q@@T@@Q@sum@Q@@T@@Q@loc@Q@@T@@Q@sz @R@")
+    return pure::aw("BEGIN@L@RS=@Q@</package>@Q@@R@ @L@ n=@Q@@Q@;ep=@Q@0@Q@;ver=@Q@@Q@;rel=@Q@@Q@;arch=@Q@@Q@;loc=@Q@@Q@;sum=@Q@@Q@;sz=@Q@0@Q@; if(match($0,/<name>[^<]*</)) n=substr($0,RSTART+6,RLENGTH-7); if(n==@Q@@Q@) next; if(match($0,/<arch>[^<]*</)) arch=substr($0,RSTART+6,RLENGTH-7); if(match($0,/<version [^>]*>/))@L@ v=substr($0,RSTART,RLENGTH); if(match(v,/epoch=@Q@[^@Q@]*@Q@/)) ep=substr(v,RSTART+7,RLENGTH-8); if(match(v,/ ver=@Q@[^@Q@]*@Q@/)) ver=substr(v,RSTART+6,RLENGTH-7); if(match(v,/ rel=@Q@[^@Q@]*@Q@/)) rel=substr(v,RSTART+6,RLENGTH-7) @R@ if(match($0,/<checksum type=@Q@sha256@Q@[^>]*>[0-9a-f]+/))@L@ s=substr($0,RSTART,RLENGTH); sub(/^.*>/,@Q@@Q@,s); sum=s @R@ if(match($0,/<location [^>]*href=@Q@[^@Q@]*@Q@/))@L@ l=substr($0,RSTART,RLENGTH); sub(/^.*href=@Q@/,@Q@@Q@,l); sub(/@Q@$/,@Q@@Q@,l); loc=l @R@ if(match($0,/<size package=@Q@[0-9]+@Q@/)) sz=substr($0,RSTART+15,RLENGTH-16); print n@Q@@T@@Q@ep@Q@@T@@Q@ver@Q@@T@@Q@rel@Q@@T@@Q@arch@Q@@T@@Q@sum@Q@@T@@Q@loc@Q@@T@@Q@sz @R@")
 end
 
-;; repomd.xml → "<sha256> <href>" wpisu `primary`.
+;; repomd.xml → "<sha256> <href>" wpisu o typie `t` (gawk -v t=primary|filelists).
 fn repomd_awk() -> string is
-    return pure::aw("/<data type=@Q@primary@Q@>/@L@f=1@R@ f&&/<checksum type=@Q@sha256@Q@>/@L@match($0,/>[0-9a-f]+</);c=substr($0,RSTART+1,RLENGTH-2)@R@ f&&/<location href=/@L@match($0,/href=@Q@[^@Q@]+@Q@/);h=substr($0,RSTART+6,RLENGTH-7)@R@ f&&/<[/]data>/@L@print c@Q@ @Q@h;exit@R@")
+    return pure::aw("BEGIN@L@q=sprintf(@Q@%c@Q@,34)@R@ index($0,@Q@<data type=@Q@ q t q @Q@>@Q@)@L@f=1@R@ f&&/<checksum type=@Q@sha256@Q@>/@L@match($0,/>[0-9a-f]+</);c=substr($0,RSTART+1,RLENGTH-2)@R@ f&&/<location /@L@match($0,/href=@Q@[^@Q@]+@Q@/);h=substr($0,RSTART+6,RLENGTH-7)@R@ f&&/<[/]data>/@L@print c@Q@ @Q@h;exit@R@")
 end
 
 pub fn meta_dir(cache: string, repo: string) -> string is
@@ -53,61 +53,298 @@ end
 
 ;; index.tsv z primary.xml albo z pliku z blokami <package>.
 pub fn build_index(xml: string, out: string) -> string is
-    return run("gawk " + ft::sys::sq(index_awk()) + " " + ft::sys::sq(xml) + " > " + ft::sys::sq(out))
+    let part: string = out + ".tmp"
+    let e: string = run("gawk " + ft::sys::sq(index_awk()) + " " + ft::sys::sq(xml) + " > " + ft::sys::sq(part))
+    if e != "" is return e end
+    return run("mv -f " + ft::sys::sq(part) + " " + ft::sys::sq(out))   ;; atomowo: czytelnicy nie widzą połowy indeksu
 end
 
-;; Synchronizacja jednego repo; pomija primary, gdy sha256 z repomd się nie zmienił.
-pub fn sync(cache: string, r: conf::Repo) -> string is
-    let d: string = meta_dir(cache, r.name)
-    ft::sys::mkdir_p(d)
-    let md: string = ft::text::path_join(d, "repomd.xml")
-    let mut e: string = run("curl -fsSL --retry 3 -o " + ft::sys::sq(md) + " " + ft::sys::sq(pure::url_join(r.baseurl, "repodata/repomd.xml")))
-    if e != "" is return "repo " + r.name + ": " + e end
-    let x: sys::Exec = ft::sys::exec("gawk " + ft::sys::sq(repomd_awk()) + " " + ft::sys::sq(md))
-    let parts: [string] = pure::split(ft::text::trim(x.out), " ")
-    if x.code != 0 || parts.len() != 2 || parts[0] == "" || parts[1] == "" is
-        return "repo " + r.name + ": nie znaleziono wpisu primary w repomd.xml"
-    end
-    let sha: string = parts[0]
-    let href: string = parts[1]
-    let stamp: string = ft::text::path_join(d, "primary.stamp")
-    if fs::exists(stamp) && fs::exists(primary_xml(cache, r.name)) && fs::exists(index_tsv(cache, r.name)) is
-        if ft::text::trim(fs::read(stamp)) == sha is return "" end
-    end
-    let dl: string = ft::text::path_join(d, "primary.download")
-    e = run("curl -fsSL --retry 3 -o " + ft::sys::sq(dl) + " " + ft::sys::sq(pure::url_join(r.baseurl, href)))
-    if e != "" is return "repo " + r.name + ": " + e end
-    let got: sys::Exec = ft::sys::exec("sha256sum " + ft::sys::sq(dl))
+pub const CURL: string = "curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 20 --speed-limit 1024 --speed-time 60"
+
+;; Maksymalna liczba lustrzanych adresów próbowanych podczas jednej synchronizacji.
+const MAX_MIRRORS: int = 5
+
+;; mirrorlist (zwykły tekst, jeden baseurl w wierszu; `#` = komentarz) → baseurle.
+fn mirrorlist_awk() -> string is
+    return pure::aw("/^[ ]*(https?|ftp|file):[/][/]/@L@gsub(/[ \r]+$/,@Q@@Q@); sub(/^[ ]+/,@Q@@Q@); print $1@R@")
+end
+
+;; metalink (XML) → baseurle: wartości <url …>https://host/…/repodata/repomd.xml</url> bez końcówki repodata/repomd.xml.
+;; Tylko http(s); kolejność z pliku (metalink ma już ranking `preference`).
+fn metalink_urls_awk() -> string is
+    return pure::aw("@L@ s=$0; while(match(s,/<url[^>]*>(https?|ftp|file):[/][/][^<]*<[/]url>/))@L@ u=substr(s,RSTART,RLENGTH); s=substr(s,RSTART+RLENGTH); sub(/^<url[^>]*>/,@Q@@Q@,u); sub(/<[/]url>$/,@Q@@Q@,u); sub(/repodata[/]repomd[.]xml$/,@Q@@Q@,u); if(u!=@Q@@Q@ && !(u in seen))@L@ seen[u]=1; print u @R@ @R@ @R@")
+end
+
+;; metalink → sha256 pliku repomd.xml (pierwszy <hash type="sha256">).
+fn metalink_hash_awk() -> string is
+    return pure::aw("!d&&match($0,/<hash type=@Q@sha256@Q@>[0-9a-f]+/)@L@ h=substr($0,RSTART,RLENGTH); sub(/^.*>/,@Q@@Q@,h); print h; d=1 @R@")
+end
+
+;; Sprawdza sha256 pliku. "" = zgodny.
+fn verify_sha(file: string, want: string) -> string is
+    let got: sys::Exec = ft::sys::exec("sha256sum " + ft::sys::sq(file))
     let g: [string] = pure::split(ft::text::trim(got.out), " ")
-    if got.code != 0 || g[0] != sha is
-        ft::sys::rm_f(dl)
-        return "repo " + r.name + ": zła suma sha256 primary (oczekiwano " + sha + ")"
+    if got.code != 0 || g[0] != want is return "zła suma sha256 " + pure::basename(file) + " (oczekiwano " + want + ")" end
+    return ""
+end
+
+;; Lista kandydatów baseurl dla repo: jawny baseurl, potem mirrorlist, potem metalink.
+;; Zwraca ["baseurl" TAB "sha256 repomd z metalink albo pusty", …] (maks. MAX_MIRRORS). Błąd pobrania listy
+;; nie jest fatalny, o ile zostaje jakikolwiek kandydat.
+fn candidates(d: string, r: conf::Repo) -> [string] is
+    let mut out: [string] = []
+    if r.baseurl != "" is out.push(r.baseurl + pure::tab()) end
+    if r.mirrorlist != "" is
+        let f: string = ft::text::path_join(d, "mirrorlist.txt")
+        if run(CURL + " -o " + ft::sys::sq(f) + " " + ft::sys::sq(r.mirrorlist)) == "" is
+            let x: sys::Exec = ft::sys::exec("gawk " + ft::sys::sq(mirrorlist_awk()) + " " + ft::sys::sq(f))
+            let ls: [string] = ft::text::lines(x.out)
+            let mut i: int = 0
+            while i < ls.len() && out.len() < MAX_MIRRORS is
+                if ft::text::trim(ls[i]) != "" is out.push(ft::text::trim(ls[i]) + pure::tab()) end
+                i += 1
+            end
+        end
     end
-    let named: string = ft::text::path_join(d, "primary." + pure::basename(href))
+    if r.metalink != "" is
+        let f2: string = ft::text::path_join(d, "metalink.xml")
+        if run(CURL + " -o " + ft::sys::sq(f2) + " " + ft::sys::sq(r.metalink)) == "" is
+            let h: sys::Exec = ft::sys::exec("gawk " + ft::sys::sq(metalink_hash_awk()) + " " + ft::sys::sq(f2))
+            let want: string = ft::text::trim(h.out)
+            let x2: sys::Exec = ft::sys::exec("gawk " + ft::sys::sq(metalink_urls_awk()) + " " + ft::sys::sq(f2))
+            let ls2: [string] = ft::text::lines(x2.out)
+            let mut j: int = 0
+            while j < ls2.len() && out.len() < MAX_MIRRORS is
+                if ft::text::trim(ls2[j]) != "" is out.push(ft::text::trim(ls2[j]) + pure::tab() + want) end
+                j += 1
+            end
+        end
+    end
+    return out
+end
+
+;; Pobiera jeden składnik repomd (`primary` / `filelists`) do <d>/<name>.xml; pomija, gdy stamp = sha256.
+fn fetch_component(d: string, base: string, name: string, sha: string, href: string) -> string is
+    let stamp: string = ft::text::path_join(d, name + ".stamp")
+    let xml: string = ft::text::path_join(d, name + ".xml")
+    if fs::exists(stamp) && fs::exists(xml) && ft::text::trim(fs::read(stamp)) == sha is return "" end
+    let dl: string = ft::text::path_join(d, name + ".download")
+    let mut e: string = run(CURL + " -o " + ft::sys::sq(dl) + " " + ft::sys::sq(pure::url_join(base, href)))
+    if e != "" is return e end
+    e = verify_sha(dl, sha)
+    if e != "" is
+        ft::sys::rm_f(dl)
+        return name + ": " + e
+    end
+    let named: string = ft::text::path_join(d, name + "." + pure::basename(href))
     e = run("mv -f " + ft::sys::sq(dl) + " " + ft::sys::sq(named))
     if e != "" is return e end
-    let tmpx: string = ft::text::path_join(d, "primary.xml.tmp")
+    let tmpx: string = xml + ".tmp"
     e = run(decompress_cmd(named) + " > " + ft::sys::sq(tmpx))
-    if e != "" is return "repo " + r.name + ": " + e end
-    e = run("mv -f " + ft::sys::sq(tmpx) + " " + ft::sys::sq(primary_xml(cache, r.name)))
+    if e != "" is return name + ": " + e end
+    e = run("mv -f " + ft::sys::sq(tmpx) + " " + ft::sys::sq(xml))
     if e != "" is return e end
     ft::sys::rm_f(named)
-    e = build_index(primary_xml(cache, r.name), index_tsv(cache, r.name))
-    if e != "" is return e end
-    if !ft::sys::write_text(stamp, sha) is return "nie można zapisać " + stamp end
+    ft::sys::rm_f(stamp)   ;; stamp zapisujemy dopiero, gdy cały zestaw (np. indeks) jest gotowy — patrz sync_from
     return ""
+end
+
+fn repomd_entry(md: string, comp: string) -> [string] is
+    let x: sys::Exec = ft::sys::exec("gawk -v t=" + ft::sys::sq(comp) + " " + ft::sys::sq(repomd_awk()) + " " + ft::sys::sq(md))
+    return pure::split(ft::text::trim(x.out), " ")
+end
+
+;; Weryfikacja podpisu GPG repomd.xml (repo_gpgcheck). Klucze z `gpgkey` (URL-e rozdzielone przecinkiem/spacją,
+;; także file://) trafiają do <cache>/keys, a z nich powstaje WŁASNY pęk kluczy <cache>/gpg/<repo> (nie dotykamy
+;; ~/.gnupg ani bazy rpm systemu). Podpis `repomd.xml.asc` jest weryfikowany przez gpgv; brak podpisu/klucza = błąd.
+;; "" = podpis poprawny.
+fn verify_repomd_sig(cache: string, r: conf::Repo, md: string, sig_url: string) -> string is
+    if !ft::sys::have_tool("gpg") || !ft::sys::have_tool("gpgv") is return "repo_gpgcheck=true wymaga `gpg` i `gpgv` (pakiet gnupg2) albo ustaw repo_gpgcheck => false" end
+    if r.gpgkey == "" is return "repo_gpgcheck=true wymaga gpgkey" end
+    let kd: string = ft::text::path_join(cache, "keys")
+    let home: string = ft::text::path_join(ft::text::path_join(cache, "gpg"), r.name)
+    ft::sys::mkdir_p(kd)
+    ft::sys::rm_rf(home)
+    ft::sys::mkdir_p(home)
+    let mut chm: string = run("chmod 700 " + ft::sys::sq(home))
+    let urls: [string] = pure::split(pure::subst(r.gpgkey, ",", " "), " ")
+    let mut u: int = 0
+    let mut nkeys: int = 0
+    while u < urls.len() is
+        if urls[u] != "" is
+            let f: string = ft::text::path_join(kd, r.name + "-" + ft::text::istr(u) + ".gpg")
+            let mut e: string = run(CURL + " -o " + ft::sys::sq(f) + " " + ft::sys::sq(urls[u]))
+            if e != "" is return "klucz repo " + r.name + ": " + e end
+            e = run("gpg --homedir " + ft::sys::sq(home) + " --batch --no-tty --quiet --import " + ft::sys::sq(f))
+            if e != "" is return "import klucza repo " + r.name + ": " + e end
+            nkeys += 1
+        end
+        u += 1
+    end
+    if nkeys == 0 is return "repo_gpgcheck=true: pusty gpgkey" end
+    let kr: string = ft::text::path_join(home, "keyring.gpg")
+    chm = run("gpg --homedir " + ft::sys::sq(home) + " --batch --no-tty --quiet --export > " + ft::sys::sq(kr))
+    if chm != "" is return chm end
+    let sig: string = md + ".asc"
+    let se: string = run(CURL + " -o " + ft::sys::sq(sig) + " " + ft::sys::sq(sig_url))
+    if se != "" is return "brak podpisu repomd.xml.asc: " + se end
+    let v: sys::Exec = ft::sys::exec("gpgv --homedir " + ft::sys::sq(home) + " --keyring " + ft::sys::sq(kr) + " " + ft::sys::sq(sig) + " " + ft::sys::sq(md) + " 2>&1")
+    ft::sys::rm_f(sig)
+    if v.code != 0 is return "zły podpis GPG repomd.xml: " + ft::text::trim(v.out) end
+    return ""
+end
+
+;; Synchronizacja z jednego konkretnego baseurl (`want_repomd` = sha256 z metalink albo "").
+fn sync_from(cache: string, r: conf::Repo, base: string, want_repomd: string) -> string is
+    let d: string = meta_dir(cache, r.name)
+    let md: string = ft::text::path_join(d, "repomd.xml")
+    let mdn: string = md + ".new"
+    let mut e: string = run(CURL + " -o " + ft::sys::sq(mdn) + " " + ft::sys::sq(pure::url_join(base, "repodata/repomd.xml")))
+    if e != "" is return e end
+    if want_repomd != "" is
+        e = verify_sha(mdn, want_repomd)   ;; lustro z nieaktualnym/zmienionym repomd odpada
+        if e != "" is
+            ft::sys::rm_f(mdn)
+            return "repomd.xml z " + base + ": " + e
+        end
+    end
+    if r.repo_gpgcheck is
+        e = verify_repomd_sig(cache, r, mdn, pure::url_join(base, "repodata/repomd.xml.asc"))
+        if e != "" is
+            ft::sys::rm_f(mdn)
+            return "repomd.xml z " + base + ": " + e   ;; nie ufamy temu lustru; sync próbuje następnego
+        end
+    end
+    e = run("mv -f " + ft::sys::sq(mdn) + " " + ft::sys::sq(md))
+    if e != "" is return e end
+    let p: [string] = repomd_entry(md, "primary")
+    if p.len() != 2 || p[0] == "" || p[1] == "" is return "nie znaleziono wpisu primary w repomd.xml" end
+    let pstamp: string = ft::text::path_join(d, "primary.stamp")
+    let idx: string = index_tsv(cache, r.name)
+    let primary_fresh: bool = fs::exists(pstamp) && fs::exists(primary_xml(cache, r.name)) && fs::exists(idx) && ft::text::trim(fs::read(pstamp)) == p[0]
+    if !primary_fresh is
+        e = fetch_component(d, base, "primary", p[0], p[1])
+        if e != "" is return e end
+        e = build_index(primary_xml(cache, r.name), idx)
+        if e != "" is return e end
+        if !ft::sys::write_text(pstamp, p[0]) is return "nie można zapisać " + pstamp end
+    end
+    if r.filelists is
+        let f: [string] = repomd_entry(md, "filelists")
+        if f.len() != 2 || f[0] == "" || f[1] == "" is return "filelists => true, ale repomd.xml nie ma wpisu filelists" end
+        let fstamp: string = ft::text::path_join(d, "filelists.stamp")
+        let fresh: bool = fs::exists(fstamp) && fs::exists(filelists_xml(cache, r.name)) && ft::text::trim(fs::read(fstamp)) == f[0]
+        if !fresh is
+            e = fetch_component(d, base, "filelists", f[0], f[1])
+            if e != "" is return e end
+            if !ft::sys::write_text(fstamp, f[0]) is return "nie można zapisać " + fstamp end
+        end
+    end
+    if !ft::sys::write_text(ft::text::path_join(d, "baseurl.chosen"), base) is return "nie można zapisać baseurl.chosen" end
+    return ""
+end
+
+pub fn filelists_xml(cache: string, repo: string) -> string is
+    return ft::text::path_join(meta_dir(cache, repo), "filelists.xml")
+end
+
+;; Synchronizacja jednego repo (z blokadą cache).
+pub fn sync(cache: string, r: conf::Repo) -> string is
+    ft::sys::mkdir_p(cache)
+    let le: string = lock::acquire(cache, 600)
+    if le != "" is return le end
+    let e: string = sync_unlocked(cache, r)
+    lock::release(cache)
+    return e
+end
+
+;; Jak `sync`, ale BEZ blokady — wywołujący (sync_all) trzyma ją już sam.
+;; Próbuje kolejnych kandydatów (baseurl → mirrorlist → metalink); pierwszy, który się uda, zostaje zapamiętany w
+;; <meta>/baseurl.chosen i jest używany do pobierania RPM (meta::resolved).
+fn sync_unlocked(cache: string, r: conf::Repo) -> string is
+    let d: string = meta_dir(cache, r.name)
+    ft::sys::mkdir_p(d)
+    let cs: [string] = candidates(d, r)
+    if cs.len() == 0 is return "repo " + r.name + ": brak działającego baseurl/mirrorlist/metalink" end
+    ;; wszystkie kandydaty zapamiętujemy do failoveru przy pobieraniu RPM (download_bases)
+    let mut cl: string = ""
+    let mut ci: int = 0
+    while ci < cs.len() is
+        cl = cl + pure::split(cs[ci], pure::tab())[0] + "\n"
+        ci += 1
+    end
+    if !ft::sys::write_text(ft::text::path_join(d, "candidates.list"), cl) is return "nie można zapisać candidates.list" end
+    let mut last: string = ""
+    let mut i: int = 0
+    while i < cs.len() is
+        let kv: [string] = pure::split(cs[i], pure::tab())
+        let mut want: string = ""
+        if kv.len() > 1 is want = kv[1] end
+        let e: string = sync_from(cache, r, kv[0], want)
+        if e == "" is return "" end
+        last = "repo " + r.name + " (" + kv[0] + "): " + e
+        i += 1
+    end
+    return last
 end
 
 pub fn sync_all(cache: string, repos: [conf::Repo]) -> string is
+    ft::sys::mkdir_p(cache)
+    let le: string = lock::acquire(cache, 600)
+    if le != "" is return le end
     let mut i: int = 0
-    while i < repos.len() is
-        if repos[i].enabled is
-            let e: string = sync(cache, repos[i])
-            if e != "" is return e end
-        end
+    let mut err: string = ""
+    while i < repos.len() && err == "" is
+        if repos[i].enabled is err = sync_unlocked(cache, repos[i]) end
         i += 1
     end
-    return ""
+    lock::release(cache)
+    return err
+end
+
+;; Kolejność luster do pobierania RPM: lustro, które obsłużyło synchronizację (r.baseurl po `resolved`), potem pozostałe
+;; kandydaty z ostatniej synchronizacji (baseurl/mirrorlist/metalink). Bez duplikatów.
+pub fn download_bases(cache: string, r: conf::Repo) -> [string] is
+    let mut out: [string] = []
+    if r.baseurl != "" is out.push(r.baseurl) end
+    let f: string = ft::text::path_join(meta_dir(cache, r.name), "candidates.list")
+    if fs::exists(f) is
+        let ls: [string] = ft::text::lines(fs::read(f))
+        let mut i: int = 0
+        while i < ls.len() is
+            let b: string = ft::text::trim(ls[i])
+            i += 1
+            if b == "" is continue end
+            let mut dup: bool = false
+            let mut k: int = 0
+            while k < out.len() is
+                if out[k] == b is dup = true end
+                k += 1
+            end
+            if !dup is out.push(b) end
+        end
+    end
+    return out
+end
+
+;; Repozytoria z `baseurl` ustawionym na lustro, które faktycznie obsłużyło synchronizację (mirrorlist/metalink).
+;; Wywołuj po sync_all, przed solverem i pobieraniem RPM.
+pub fn resolved(cache: string, repos: [conf::Repo]) -> [conf::Repo] is
+    let mut out: [conf::Repo] = []
+    let mut i: int = 0
+    while i < repos.len() is
+        let r: conf::Repo = repos[i]
+        i += 1
+        let f: string = ft::text::path_join(meta_dir(cache, r.name), "baseurl.chosen")
+        if (r.mirrorlist != "" || r.metalink != "") && fs::exists(f) is
+            let b: string = ft::text::trim(fs::read(f))
+            if b != "" is
+                out.push(conf::Repo { name: r.name, baseurl: b, mirrorlist: r.mirrorlist, metalink: r.metalink, filelists: r.filelists,
+                    enabled: r.enabled, gpgcheck: r.gpgcheck, gpgkey: r.gpgkey, repo_gpgcheck: r.repo_gpgcheck, priority: r.priority })
+            else is out.push(r) end
+        else is out.push(r) end
+    end
+    return out
 end
 
 ;; Najwyższa wersja "ver-rel" pakietu `name` we wszystkich indeksach (sort -V). "" gdy brak.
