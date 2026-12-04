@@ -305,3 +305,54 @@ pub fn free_system_id(used: [int]) -> int is
     end
     return 0 - 1
 end
+
+;; ── Dopasowanie wersji bez release i rozbiór NEVRA ──────────────────────────
+
+;; Czy `evr` (np. "1:2.3-4.fc43") pasuje do wersji `ver` podanej bez release (np. "2.3" albo "1:2.3")?
+;; libsolv porównuje "= 2.3" ściśle z "2.3-4" (brak dopasowania — sprawdzone na libsolv 0.7), a użytkownik
+;; oczekuje semantyki RPM: brak release w żądaniu pasuje do dowolnego release. Epoch pomijany, gdy `ver` go nie ma.
+pub fn evr_matches(evr: string, ver: string) -> bool is
+    if ver == "" is return false end
+    let mut e: string = evr
+    if find(ver, ":") < 0 is
+        let c: int = find(evr, ":")
+        if c >= 0 is e = evr[c + 1..evr.len()] end
+    end
+    if e == ver is return true end
+    return starts_with(e, ver + "-")
+end
+
+;; "name-[epoch:]ver-rel.arch" → [name, epoch, ver, rel, arch] (epoch "0" gdy brak; puste pola gdy format zły).
+pub fn split_nevra(n: string) -> [string] is
+    let bad: [string] = ["", "0", "", "", ""]
+    let mut dot: int = n.len() - 1
+    while dot >= 0 && n[dot..dot + 1] != "." is dot -= 1 end
+    if dot <= 0 is return bad end
+    let arch: string = n[dot + 1..n.len()]
+    let rest: string = n[0..dot]
+    let mut r: int = rest.len() - 1
+    while r >= 0 && rest[r..r + 1] != "-" is r -= 1 end
+    if r <= 0 is return bad end
+    let rel: string = rest[r + 1..rest.len()]
+    let before: string = rest[0..r]
+    let mut v: int = before.len() - 1
+    while v >= 0 && before[v..v + 1] != "-" is v -= 1 end
+    if v <= 0 is return bad end
+    let name: string = before[0..v]
+    let ev: string = before[v + 1..before.len()]
+    let mut epoch: string = "0"
+    let mut ver: string = ev
+    let c: int = find(ev, ":")
+    if c >= 0 is
+        epoch = ev[0..c]
+        ver = ev[c + 1..ev.len()]
+    end
+    return [name, epoch, ver, rel, arch]
+end
+
+;; Klucz bloku w installed.xml: "name TAB ver TAB rel TAB arch" (jak w instdb::blocks_awk). "" gdy NEVRA zły.
+pub fn nevra_key(n: string) -> string is
+    let f: [string] = split_nevra(n)
+    if f[0] == "" is return "" end
+    return f[0] + tab() + f[2] + tab() + f[3] + tab() + f[4]
+end
