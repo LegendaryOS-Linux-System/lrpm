@@ -15,7 +15,7 @@ mod pure
 mod lpath
 mod conf
 mod policy
-mod lock
+mod cachelock
 mod meta
 mod instdb
 mod solve
