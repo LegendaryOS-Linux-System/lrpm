@@ -64,10 +64,10 @@ end
 ;; Pobiera wszystkie brakujące RPM-y z `steps`, weryfikuje sha256 i podpis. "" albo błąd.
 pub fn fetch_all(cache: string, repos: [conf::Repo], steps: [pure::Step]) -> string is
     ft::sys::mkdir_p(cache)
-    let le: string = lock::acquire(cache, 1800)   ;; równoległe pobieranie tych samych plików psułoby weryfikację sha256
+    let le: string = cachelock::acquire(cache, 1800)   ;; równoległe pobieranie tych samych plików psułoby weryfikację sha256
     if le != "" is return le end
     let e: string = fetch_all_unlocked(cache, repos, steps)
-    lock::release(cache)
+    cachelock::release(cache)
     return e
 end
 
