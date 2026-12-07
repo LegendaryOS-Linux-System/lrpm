@@ -26,7 +26,7 @@ API wysokiego poziomu: `txn::prepare(Request, download)`, `txn::install_into(roo
 * Źródła metadanych: `baseurl`, `mirrorlist` (kolejne lustra próbowane po kolei), `metalink` (jak mirrorlist + weryfikacja sha256 `repomd.xml`).
   Lustro, które obsłużyło sync, jest zapamiętane (`meta/<repo>/baseurl.chosen`) i używane do pobierania RPM (`meta::resolved`).
 * `filelists => true` w `repos.hk`: pobiera filelists.xml, ładuje go do solvera (`pool_addfileprovides`) i dopisuje `<file>` do `installed.xml`.
-* Blokada cache między równoległymi procesami (`lock.h#`: `mkdir` + pid, przejmowanie po martwym właścicielu, timeout).
+* Blokada cache między równoległymi procesami (`cachelock.h#`: `mkdir` + pid, przejmowanie po martwym właścicielu, timeout).
 * `repo_gpgcheck => true` + `gpgkey`: weryfikacja podpisu GPG `repomd.xml` (własny pęk kluczy w cache, gpgv; zły/brak podpisu odrzuca lustro).
 * Integracja lpm/lepm: `docs/INTEGRATION.md`, jedno wywołanie `txn::flat_commit_rows` po zastosowaniu transakcji.
 * Pobieranie RPM ma failover luster: przy złej sumie sha256 lub błędzie pliku próbowane są kolejne lustra z ostatniej synchronizacji
