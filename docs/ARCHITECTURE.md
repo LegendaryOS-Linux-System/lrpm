@@ -21,8 +21,8 @@ ponownie). Zamiast osobnego formatu kopiujemy bloki `<package>` z `primary.xml` 
 ## Znane ograniczenia (stan 0.3)
 * `primary.xml` zawiera tylko podzbiór plików (`/etc`, `/usr/bin`, `/usr/sbin`…); `Requires: /ścieżka` spoza niego wymaga `filelists => true` w repos.hk (duże pobranie, domyślnie wyłączone).
 * Mirrorlist/metalink: lustro wybierane przy synchronizacji metadanych; pobieranie RPM ma failover na pozostałe lustra z ostatniego sync (candidates.list).
-* Blokada cache (`lock.h#`) nie jest wielokrotna (reentrant) i dotyczy synchronizacji oraz pobierania; solver czyta pliki zapisywane atomowo (`mv`).
+* Blokada cache (`cachelock.h#`) nie jest wielokrotna (reentrant) i dotyczy synchronizacji oraz pobierania; solver czyta pliki zapisywane atomowo (`mv`).
 * Podpis `repomd.xml` jest weryfikowany tylko przy `repo_gpgcheck => true` (domyślnie wyłączone, jak w dnf).
-* Priorytety repo są (`priority`), brak delta-RPM, brak `modular` (Fedora 43 — brak modułów w repo głównym).
+* Priorytety repo są (`priority`), brak delta-RPM, brak `modular` (Fedora 43+, w tym 45 — brak modułów w repo głównym).
 * Kolejność rozpakowania: tylko `filesystem`, `setup` najpierw; brak pełnego porządku transakcji libsolv.
 * Cały kod **niezweryfikowany** kompilatorem (sesja bez `h#`/`bit`/libsolv). Pierwszy krok: `bit build` + `h# test src/tests/pure_test.h#`.
