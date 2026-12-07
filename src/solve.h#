@@ -26,6 +26,23 @@ pub struct Solution is
     pub warnings: [string]   ;; np. specyfikacja, która nic nie dopasowała
 end
 
+
+;; filelists.xml -> rozszerzenie istniejącego repo (libsolv: repo_add_rpmmd + REPO_EXTEND_SOLVABLES).
+;; Lokalny odpowiednik `satsolv::repo::add_rpmmd_filelists`, którego publiczny satsolv
+;; opisuje w dokumentacji, ale nie implementuje (E: undefined fn sv_repo_add_rpmmd_filelists).
+fn add_rpmmd_filelists_local(p: int, r: int, path: string) -> sv::SatResult<i32> is
+    let fp: int = sv::ffi::solv_xfopen(path, "r")
+    if fp == 0 is
+        return sv::SatResult::Err("nie mozna otworzyc pliku: " + path)
+    end
+    let rc: i32 = sv::ffi::repo_add_rpmmd(r, fp, 0, sv::repo::REPO_EXTEND_SOLVABLES)
+    sv::ffi::fclose(fp)
+    if rc != 0 is
+        return sv::SatResult::Err("repo_add_rpmmd (filelists) nie powiodlo sie: " + sv::pool::error_string(p))
+    end
+    return sv::SatResult::Ok(rc)
+end
+
 fn fail(msg: string) -> Solution is
     return Solution { ok: false, error: msg, problems: [], steps: [], removals: [], actions: [], replaced: [], warnings: [] }
 end
@@ -319,7 +336,7 @@ pub fn resolve_req(cache: string, repos: [conf::Repo], pol: policy::Policy, arch
             ;; opcjonalne filelists.xml (repos.hk: filelists => true) — zależności od plików spoza primary
             let fx: string = meta::filelists_xml(cache, repos[i].name)
             if repos[i].filelists && fs::exists(fx) is
-                let rf = sv::repo::add_rpmmd_filelists(p, h, fx)
+                let rf = add_rpmmd_filelists_local(p, h, fx)
                 if !sv::result::is_ok(rf) is
                     let mf: string = sv::result::error_message(rf)
                     sv::pool::destroy(p)
