@@ -251,10 +251,10 @@ end
 ;; Synchronizacja jednego repo (z blokadą cache).
 pub fn sync(cache: string, r: conf::Repo) -> string is
     ft::sys::mkdir_p(cache)
-    let le: string = lock::acquire(cache, 600)
+    let le: string = cachelock::acquire(cache, 600)
     if le != "" is return le end
     let e: string = sync_unlocked(cache, r)
-    lock::release(cache)
+    cachelock::release(cache)
     return e
 end
 
@@ -290,7 +290,7 @@ end
 
 pub fn sync_all(cache: string, repos: [conf::Repo]) -> string is
     ft::sys::mkdir_p(cache)
-    let le: string = lock::acquire(cache, 600)
+    let le: string = cachelock::acquire(cache, 600)
     if le != "" is return le end
     let mut i: int = 0
     let mut err: string = ""
@@ -298,7 +298,7 @@ pub fn sync_all(cache: string, repos: [conf::Repo]) -> string is
         if repos[i].enabled is err = sync_unlocked(cache, repos[i]) end
         i += 1
     end
-    lock::release(cache)
+    cachelock::release(cache)
     return err
 end
 
